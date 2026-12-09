@@ -1,489 +1,446 @@
 # gguf-runner
 
-`gguf-runner` is a small command-line tool that lets you run AI models on your own machine.
+`gguf-runner` runs GGUF models on the CPU, in pure Rust. It is a library that puts text, vision,
+speech, and face models inside a Rust program, and a command-line tool built on the same engine.
 
-The idea behind this project is simple: local AI should feel like a normal Unix-style tool.
-You point it to a `.gguf` model file, ask a question, and stream the answer in your terminal.
-No cloud API, no GPU setup maze, and no heavy platform around it.
+Weights are memory-mapped from a file or from bytes compiled into the binary. Inference uses the
+CPU's vector instructions (NEON on AArch64; AVX2, AVX-VNNI, and AVX-512 on x86-64, chosen at
+runtime), so a model runs wherever the binary runs: offline, with the data staying on the machine.
 
-It is built for people who want to:
-- run models fully offline
-- keep data local
-- script prompts in shell workflows
-- experiment with different model sizes on regular hardware
+## Models
 
-Under the hood, `gguf-runner` uses memory mapping (`mmap`) and CPU-only inference.
-This means execution is not constrained by GPU availability or fixed GPU memory (VRAM) limits.
-In theory, the upper bound shifts toward storage capacity, with the tradeoff that larger working sets become slower.
-In practice, performance is often as good as your filesystem caching behavior allows, so warm-cache runs can feel much faster than cold starts.
+### In use
 
-If you are new to the project, start with the quick steps below and you should get your first response in a few minutes.
+The engine is developed and tuned against this set:
 
-## Getting Started
+| Capability | Model | Files | Source |
+|---|---|---|---|
+| Text, tool calls, image understanding | MiniCPM-V 4.6 Thinking (Q6_K) | `MiniCPM-V-4_6-Thinking-Q6_K.gguf` (630 MB), `mmproj-model-f16.gguf` (1.1 GB) | [openbmb/MiniCPM-V-4.6-Thinking-gguf](https://huggingface.co/openbmb/MiniCPM-V-4.6-Thinking-gguf) |
+| Speech to text | Qwen3-ASR 1.7B (Q8_0) | `Qwen3-ASR-1.7B-Q8_0.gguf`, `mmproj-Qwen3-ASR-1.7B-Q8_0.gguf` | [ggml-org/Qwen3-ASR-1.7B-GGUF](https://huggingface.co/ggml-org/Qwen3-ASR-1.7B-GGUF) |
+| Speaker recognition | x-vector, VoxCeleb | `speaker-xvector.gguf` (17 MB) | [speechbrain/spkrec-xvect-voxceleb](https://huggingface.co/speechbrain/spkrec-xvect-voxceleb), converted to the `speaker_xvector` layout |
+| Face detection | YuNet 2023mar | `face-yunet-2023mar-f32.gguf` (0.2 MB) | [opencv/face_detection_yunet](https://huggingface.co/opencv/face_detection_yunet), converted with `--face-convert-onnx` |
+| Face embeddings | SFace 2021dec | `face-sface-2021dec-f32.gguf` (38.5 MB) | [opencv/face_recognition_sface](https://huggingface.co/opencv/face_recognition_sface), converted with `--face-convert-onnx` |
 
-1. Install `gguf-runner` (choose one):
+A sidecar (`mmproj*.gguf`) sits next to its model file and is found by name.
 
-Option A: prebuilt binary from [GitHub Releases](https://github.com/apimeister/gguf-runner/releases)
+### Language and vision models tested
+
+Every model here has run through the engine. ✅ marks the inputs that were exercised, and the last
+column names the hosts with a recorded benchmark in [docs/performance.md](docs/performance.md).
+
+| Model | Family | Text | Images | Benchmarked on |
+|---|---|---|---|---|
+| `MiniCPM-V-4_6-Thinking-Q6_K.gguf` | MiniCPM-V 4.6 | ✅ | ✅ | 8700GE |
+| `MiniCPM-V-4_6-Q4_K_M.gguf` | MiniCPM-V 4.6 | ✅ | ✅ | M5 |
+| `SmolVLM-256M-Instruct-Q4_0.gguf` | SmolVLM (Idefics3) | ✅ | ✅ | |
+| `Qwen3.5-0.8B-Q4_K_M.gguf` | Qwen3.5 | ✅ | ✅ | M2, M4, M5, N150, 8700GE |
+| `Qwen3.5-2B-Q4_K_M.gguf` | Qwen3.5 | ✅ | ✅ | M2, M4, M5, N150, 8700GE |
+| `Qwen3.5-35B-A3B-Q4_K_M.gguf` | Qwen3.5 MoE | ✅ | ✅ | M4 |
+| `Qwen3-VL-2B-Instruct-Q4_K_M.gguf` | Qwen3-VL | | ✅ | M4 |
+| `Qwen3-VL-30B-A3B-Instruct-Q4_K_M.gguf` | Qwen3-VL MoE | | ✅ | M4 |
+| `Qwen3-0.6B-Q4_K_M.gguf` | Qwen3 | ✅ | | M4, N150, i5-1340P, Ultra 125H, 8700GE |
+| `Qwen3-4B-Instruct-2507-Q4_K_M.gguf` | Qwen3 | ✅ | | M4, N150, i5-1340P, i5-13600K, Ultra 125H, 8700GE |
+| `Qwen3-30B-A3B-Instruct-2507-Q4_K_S.gguf` | Qwen3 MoE | ✅ | | M4, N150, Ultra 125H, 8700GE |
+| `Qwen3-235B-A22B-Instruct-2507-Q4_K_M.gguf` | Qwen3 MoE | ✅ | | 8700GE |
+| `Qwen3-Coder-Next-Q4_K_M.gguf` | Qwen3 Next | ✅ | | M4, N150, Ultra 125H, 8700GE |
+| `Qwen2.5-Coder-14B-Instruct-Q4_K_M.gguf` | Qwen2 | ✅ | | M4, i5-1340P |
+| `gemma-3-4b-it-Q4_K_M.gguf` | Gemma 3 | ✅ | ✅ | M2, M4, i5-1340P, i5-13600K, 8700GE |
+| `gemma-3-4b-it-qat-Q4_K_M.gguf` | Gemma 3 (QAT) | ✅ | ✅ | M5 |
+| `Meta-Llama-3-8B-Instruct-Q4_K_M.gguf` | Llama 3 | ✅ | | M4, i5-1340P, i5-13600K, 8700GE |
+| `Bonsai-1.7B-Q1_0.gguf` | Qwen3, 1-bit weights | ✅ | | tool-calling study in [docs/embedded-tools.md](docs/embedded-tools.md) |
+
+Hosts: M2, M4, and M5 are Apple laptops; N150, i5-1340P, i5-13600K, and Ultra 125H are Intel
+machines; 8700GE is an AMD Ryzen 7 PRO 8700GE. For tool calling, the 2B class and larger complete
+the agent loop; the comparison is in [docs/embedded-tools.md](docs/embedded-tools.md). The
+regression harness's smoke manifest (`regression/manifests/smoke-models.txt`) names four Mistral
+models: Devstral Small 2507, Magistral Small 2507, and Ministral 3 at 3B and 14B.
+
+### Speech, speaker, face, and embedding models
+
+| Model | Purpose | Measured |
+|---|---|---|
+| `Qwen3-ASR-1.7B-Q8_0.gguf` | Speech to text | Audio pipeline on M5 in [docs/performance.md](docs/performance.md) |
+| `Qwen3-ASR-0.6B-Q8_0.gguf` | Speech to text, smaller | |
+| `speaker-xvector.gguf` (SpeechBrain VoxCeleb x-vector) | Speaker embeddings, identification, diarization | |
+| `face-yunet-2023mar-f32.gguf` | Face detection | Within 0.001 pixels of OpenCV's reference ([docs/face-recognition.md](docs/face-recognition.md)) |
+| `face-sface-2021dec-f32.gguf` | Face embeddings | Within 2e-6 per vector component of OpenCV's reference |
+| `nomic-embed-text-v1.5.Q4_K_M.gguf` | Text embeddings for retrieval | [docs/rag.md](docs/rag.md) |
+
+The loader reads the quantizations F32, F16, BF16, Q4_0 to Q8_0, Q2_K to Q6_K, and IQ4_NL.
+[docs/features.md](docs/features.md) lists the families and tensor types and
+[docs/downloading-models.md](docs/downloading-models.md) the download and conversion commands.
+
+## Library
+
+```toml
+[dependencies]
+gguf-runner = { git = "https://github.com/apimeister/gguf-runner.git", branch = "main" }
+serde_json = "1"
+```
+
+`tag = "<release>"` in place of `branch` pins a release.
+
+### Text
+
+```rust
+use gguf_runner::EmbeddedRuntime;
+use std::path::Path;
+
+let mut runtime = EmbeddedRuntime::load_from_file(Path::new("MiniCPM-V-4_6-Thinking-Q6_K.gguf"))?;
+runtime.use_hidden_think_mode().set_context_size(8192);
+
+let answer = runtime.generate_collect(&[], "What is a GGUF file?", "You are a concise assistant.")?;
+println!("{answer}");
+```
+
+A runtime is loaded once and reused. Conversation history is a slice of `(user, assistant)` pairs
+that the caller keeps; the runtime applies the model's chat template and trims to the context size.
+Decoding is greedy by default, so the same input gives the same output; `set_temperature`,
+`set_top_k`, `set_top_p`, `set_repeat_penalty`, and `set_sampling_seed` select sampling.
+
+Reasoning models think before they answer. `use_hidden_think_mode` keeps the reasoning out of the
+output and `set_hidden_think_token_cap` bounds it; `use_no_think_mode` skips it.
+
+### Tools and streaming
+
+A tool is a name, a description, an optional JSON Schema for its arguments, and a function:
+
+```rust
+use gguf_runner::Tool;
+use serde_json::{Value, json};
+
+struct Weather;
+
+impl Tool for Weather {
+    fn name(&self) -> &str {
+        "get_weather"
+    }
+    fn description(&self) -> &str {
+        "Current weather for a city."
+    }
+    fn parameters(&self) -> Option<String> {
+        Some(r#"{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}"#.into())
+    }
+    fn call(&mut self, args: &Value) -> Result<Value, String> {
+        Ok(json!({ "city": args["city"], "temperature": "22 °C", "condition": "sunny" }))
+    }
+}
+
+let mut history = Vec::new();
+let mut weather = Weather;
+let stats = runtime.generate_with_tools_streaming(
+    &mut history,
+    "What is the weather in Paris?",
+    "You are a helpful assistant.",
+    &mut [&mut weather],
+    8, // tool calls per request
+    |token| print!("{token}"),
+)?;
+eprintln!("{} prompt tokens, {} generated", stats.prefill_tokens, stats.decode_tokens);
+```
+
+The runtime asks the model for the tool-call shape its chat template defines, runs the calls, feeds
+the results back, and passes the final answer to the callback token by token. Each turn, with its
+tool calls and results, is appended to `history`. [docs/embedded-tools.md](docs/embedded-tools.md)
+covers the protocol.
+
+### Images
+
+```rust
+let image = Path::new("photo.jpg");
+let description = runtime.generate_with_image(image, "Describe this image in two sentences.", "")?;
+let text = runtime.generate_with_image(image, "Which text is visible in this image?", "")?;
+```
+
+The vision sidecar loads with the first image. MiniCPM-V sees a large image as an overview plus a
+grid of detail views, so small text stays readable. The runtime keeps the encoded views of the
+image it saw last: the second question about `photo.jpg` reuses them and goes straight to the
+language model.
+
+### Speech to text
+
+```rust
+let mut asr = EmbeddedRuntime::load_from_file(Path::new("Qwen3-ASR-1.7B-Q8_0.gguf"))?;
+let result = asr.transcribe_audio(
+    Path::new("meeting-segment.wav"),
+    "Project names: Everlock, Balder", // context: names and terms to expect
+    Some("German"),                    // language; None lets the model detect it
+)?;
+println!("[{}] {}", result.language, result.transcript);
+```
+
+Input is RIFF/WAVE with integer PCM or IEEE float samples at any sample rate and channel count;
+the runtime resamples to 16 kHz. One runtime transcribes any number of files. One call yields up
+to 512 tokens of transcript, which fits segments of about 15 seconds cut at pauses; that segment
+length also keeps the cost per second of audio flat. A forced language keeps short interjections
+in that language, and the context string steers the spelling of names.
+
+### Speaker recognition
+
+```rust
+use gguf_runner::SpeakerRuntime;
+
+let speakers = SpeakerRuntime::load_from_file(Path::new("speaker-xvector.gguf"))?;
+let index = Path::new("team.spkidx");
+
+speakers.enroll_file(index, "alice", Path::new("alice.wav"), false)?;
+
+let who = speakers.identify_file(index, Path::new("unknown.wav"))?;
+match who.speaker_id {
+    Some(id) => println!("{id} (score {:.2})", who.score.unwrap_or_default()),
+    None => println!("unknown speaker"),
+}
+
+let meeting = speakers.diarize_file(Some(index), Path::new("meeting.wav"))?;
+for segment in meeting.segments {
+    println!("{:7.1}s to {:7.1}s  {}", segment.start_seconds, segment.end_seconds, segment.speaker_id);
+}
+```
+
+The x-vector model turns a recording into a 512-dimensional voice vector; it runs on its own,
+with no language model loaded.
+A profile index keeps every enrolled recording and derives a quality-weighted profile per speaker,
+so further recordings refine a profile. On top of that the runtime offers 1:1 verification,
+open-set identification with an explicit "unknown", and diarization of a meeting recording into
+speaker segments, with known speakers named from the index. `SpeakerIndexRuntime` works on an
+index and exported vectors with the model unloaded. A voice match is an association between
+recordings; [docs/speaker-recognition.md](docs/speaker-recognition.md) describes thresholds,
+limits, and the model layout.
+
+### Faces
+
+```rust
+use gguf_runner::{FaceDetector, FaceEncoder, FaceImage};
+
+let detector = FaceDetector::load_from_file(Path::new("face-yunet-2023mar-f32.gguf"))?;
+let encoder = FaceEncoder::load_from_file(Path::new("face-sface-2021dec-f32.gguf"))?;
+
+let image = FaceImage::open(Path::new("group.jpg"))?;
+for face in detector.detect(&image)? {
+    let embedding = encoder.embed(&image, &face)?;
+    println!("face at {:?}: {} values", face.bbox, embedding.vector.len());
+}
+```
+
+The detector returns a box, five landmarks, and a score per face; the encoder returns one
+128-dimensional vector per face. Vectors of the same person are similar across images
+(`FaceEmbedding::cosine_similarity`); grouping them into people is the caller's part.
+[docs/face-recognition.md](docs/face-recognition.md) has the details.
+
+### Inside one binary
+
+Every loader has a `load_from_bytes` form that takes `&'static [u8]`, so `include_bytes!` ships a
+model inside the executable:
+
+```rust
+static MODEL: &[u8] = include_bytes!("../models/MiniCPM-V-4_6-Thinking-Q6_K.gguf");
+static MMPROJ: &[u8] = include_bytes!("../models/mmproj-MiniCPM-V-4_6-Thinking-F16.gguf");
+
+let mut runtime = EmbeddedRuntime::load_from_bytes(MODEL)?;
+runtime.load_mmproj_from_bytes(MMPROJ)?;
+```
+
+- **Several callers.** `fork()` gives a second handle on the loaded model for another thread. The
+  weights stay in memory once; each handle has its own settings and each generation its own KV
+  cache.
+- **Threads.** Kernels run on the rayon pool the call runs in. `ThreadPool::install` gives a
+  handle its own pool, which is how an interactive lane and a background lane stay apart. One
+  thread per physical core is a good pool size ([docs/performance.md](docs/performance.md)).
+- **Memory.** `set_context_size` sizes the KV cache; the model's own context length is the default.
+- **Static prompts.** `render_prefill_cache` snapshots the state after a fixed system prompt, at
+  build time for example, and `load_prefill_cache` restores it for every prompt that starts with
+  that prefix.
+- **Documents.** `load_rag_from_embedded_docs` builds a retrieval index from markdown with an
+  embedding model, and `generate` then adds the matching passages to each prompt
+  ([docs/rag.md](docs/rag.md)).
+
+## Command line
+
+### Install
+
+A prebuilt binary from [GitHub Releases](https://github.com/apimeister/gguf-runner/releases):
 
 ```bash
 tar -xzf gguf-runner-<tag>-linux-amd64.tar.gz
 ```
 
-Option B: install from source with Cargo
+Or from source:
 
 ```bash
-# default (portable)
 cargo install --git https://github.com/apimeister/gguf-runner
-
-# optimized for this machine (recommended)
-RUSTFLAGS="-C target-cpu=native" cargo install --git https://github.com/apimeister/gguf-runner
 ```
 
-On AMD Ryzen 7 PRO 8700GE, `target-cpu=native` improved:
-- tok/s: `5.668` -> `6.848` (`+20.8%`)
-- runtime: `215.522s` -> `178.041s` (`-17.4%`)
+`gguf-runner --show-features` prints the CPU features the binary was compiled with and the ones it
+detects at runtime.
 
-Note: `target-cpu=native` binaries are tuned for the build machine and are less portable across different CPUs.
-
-2. Verify installation and CPU feature detection:
+### First run
 
 ```bash
-gguf-runner --show-features
+wget https://huggingface.co/openbmb/MiniCPM-V-4.6-Thinking-gguf/resolve/main/MiniCPM-V-4_6-Thinking-Q6_K.gguf
+wget -O mmproj-MiniCPM-V-4_6-Thinking-F16.gguf \
+  https://huggingface.co/openbmb/MiniCPM-V-4.6-Thinking-gguf/resolve/main/mmproj-model-f16.gguf
+
+gguf-runner --model ./MiniCPM-V-4_6-Thinking-Q6_K.gguf --prompt "hello"
+
+gguf-runner --model ./MiniCPM-V-4_6-Thinking-Q6_K.gguf \
+  --image ./photo.jpg --prompt "Describe this image."
 ```
 
-If you used a release archive and did not move the binary into your `PATH`, run:
+### Modes
+
+**Oneshot** (the default) runs one prompt, writes the answer to stdout, and exits. It fits scripts
+and pipelines:
 
 ```bash
-./gguf-runner --show-features
-```
-
-3. Download `Qwen3.5-0.8B`:
-
-```bash
-wget https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf
-```
-
-4. Run a first text prompt:
-
-```bash
-gguf-runner \
-  --model ./Qwen3.5-0.8B-Q4_K_M.gguf \
-  --prompt "hello"
-```
-
-5. (Optional) Run a vision prompt with Qwen3.5:
-
-```bash
-wget https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf
-wget -O mmproj-Qwen3.5-2B-F16.gguf https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/mmproj-F16.gguf
-gguf-runner \
-  --model ./Qwen3.5-2B-Q4_K_M.gguf \
-  --image sample-image.jpg \
-  --prompt "Describe that image."
-```
-
-More model download examples:
-- `docs/downloading-models.md`
-
-## Working Models
-
-Known-good status from `docs/performance.md` (text benchmarks) and local model/mmproj availability.
-
-| Model | Text | Vision |
-|---|---|---|
-| `gemma-3-4b-it-Q4_K_M.gguf` | ✅ | ✅ |
-| `Meta-Llama-3-8B-Instruct-Q4_K_M.gguf` | ✅ | ❌ |
-| `Qwen2.5-Coder-14B-Instruct-Q4_K_M.gguf` | ✅ | ❌ |
-| `Qwen3-0.6B-Q4_K_M.gguf` | ✅ | ❌ |
-| `Qwen3-4B-Instruct-2507-Q4_K_M.gguf` | ✅ | ❌ |
-| `Qwen3-30B-A3B-Instruct-2507-Q4_K_S.gguf` | ✅ | ❌ |
-| `Qwen3-Coder-Next-Q4_K_M.gguf` | ✅ | ❌ |
-| `Qwen3-VL-2B-Instruct-Q4_K_M.gguf` | ⚪ | ✅ |
-| `Qwen3-VL-30B-A3B-Instruct-Q4_K_M.gguf` | ⚪ | ✅ |
-| `Qwen3.5-0.8B-Q4_K_M.gguf` | ✅ | ✅ |
-| `Qwen3.5-2B-Q4_K_M.gguf` | ✅ | ✅ |
-| `Qwen3.5-35B-A3B-UD-Q4_K_M.gguf` | ✅ | ✅ |
-
-## What You Need
-
-- A local `.gguf` model file.
-- Enough RAM for the model you choose.
-- Rust toolchain (only if you build from source).
-
-## Operation Modes
-
-`gguf-runner` has two distinct operation modes selected with `--mode`:
-
-### Oneshot mode (default)
-
-Oneshot mode runs a single prompt and exits. The model loads, generates a response, prints it to stdout, then terminates. This is the default when `--mode` is not specified.
-
-```bash
-gguf-runner \
-  --model ./Qwen3.5-0.8B-Q4_K_M.gguf \
-  --prompt "What is the capital of France?"
-```
-
-**When to use oneshot:**
-- Scripting and automation — pipe the output to other tools
-- One-off questions where you do not need a follow-up
-- CI pipelines, cron jobs, or any non-interactive context
-
-**Key characteristics:**
-- `--prompt` is required
-- Tools are **disabled** by default (pass `--allowed-tools all` to enable)
-- No persistent chat history — each invocation starts fresh
-- Output goes to stdout, making it easy to capture or pipe
-
-**Scripting examples:**
-
-```bash
-# Capture output to a variable
 SUMMARY=$(gguf-runner --model model.gguf --prompt "Summarize: $(cat notes.txt)")
-
-# Pipe into another command
-gguf-runner --model model.gguf --prompt "List five ideas for a project name" | fzf
-
-# Use in a shell script
-for file in *.md; do
-  gguf-runner --model model.gguf --prompt "Summarize this: $(cat $file)" > "${file%.md}.summary"
-done
 ```
 
-### REPL mode
-
-REPL mode starts an interactive terminal session. The model loads once and stays in memory. You type prompts and get responses in a continuous loop, with full chat history carried across turns.
-
-```bash
-gguf-runner \
-  --model ./Qwen3.5-0.8B-Q4_K_M.gguf \
-  --mode repl
-```
-
-**When to use REPL:**
-- Multi-turn conversations where context matters
-- Exploratory sessions — ask follow-up questions
-- Agentic work with file and shell tools
-- Any time you want the model to remember what you said earlier in the session
-
-**Key characteristics:**
-- Tools are **enabled** by default (pass `--allowed-tools none` to disable)
-- Chat history accumulates within the session
-- The model loads once — subsequent prompts pay no load cost
-- A status bar shows token count, speed, and context usage
-
-**Slash commands** (type `/help` inside the REPL for the current list):
+**REPL** (`--mode repl`) loads the model once and keeps a conversation with history. `--prompt`
+sends a first message. A status bar shows token count, speed, and context use.
 
 | Command | Effect |
 |---|---|
-| `/help` | Show available commands |
-| `/model` | Print the active model path |
-| `/image <path>` | Attach an image to the next prompt (vision models) |
-| `/images` | List currently attached images |
-| `/clear-images` | Remove all image attachments |
-| `/clear` | Reset chat history and image attachments |
-| `/exit` or `/quit` | Exit the REPL |
+| `/help` | Show the commands |
+| `/model` | Print the model path |
+| `/image <path>` | Attach an image to the next prompt |
+| `/images`, `/clear-images` | List or remove attached images |
+| `/clear` | Reset history and attachments |
+| `/exit`, `/quit` | Leave; `Ctrl+C` and `Esc` do the same |
 
-Tab completion works for slash commands: type `/e` and press Tab to expand to `/exit`.
+### Options
 
-Use `Ctrl+C` or `Esc` to exit at any time.
+| Option | Meaning |
+|---|---|
+| `--mode oneshot\|repl` | One request, or an interactive session |
+| `--max-tokens 256` | Upper bound on generated tokens |
+| `--context-size 4096` | Tokens of prompt and history the model keeps |
+| `--temperature 0.7` | Sampling randomness; `0` is greedy |
+| `--threads 8` | Worker threads; the number of physical cores is a good value |
+| `--think yes\|no\|hidden` | Show the reasoning (default), skip it, or reason without showing it; `--think-cap` bounds hidden reasoning |
+| `--allowed-tools <list>` | Tool names, `all`, or `none`; oneshot defaults to `none`, REPL to `all` |
+| `--show-tokens`, `--show-timings`, `--profiling`, `--debug` | Throughput, timing, per-stage profile, and debug output on stderr |
 
-**Starting with an initial prompt:**
+### Agent tools
 
-You can pass `--prompt` alongside `--mode repl` to send a first message automatically once the model is ready:
-
-```bash
-gguf-runner \
-  --model ./Qwen3.5-0.8B-Q4_K_M.gguf \
-  --mode repl \
-  --prompt "Hello, let's start by you telling me your name."
-```
-
-## Tools and Agent Capabilities
-
-Both modes support an agent layer that lets the model read files, list directories, write files, and run approved shell commands. Tools are off by default in oneshot and on by default in REPL.
-
-### Enabling and restricting tools
+The model can read and write files, list directories, and run shell commands that are on an
+allowlist: `read_file`, `list_dir`, `write_file`, `mkdir`, `rmdir`, `shell_list_allowed`,
+`shell_exec`, `shell_request_allowed`.
 
 ```bash
-# Enable all tools (oneshot — disabled by default)
-gguf-runner --model model.gguf --prompt "..." --allowed-tools all
-
-# Enable only specific tools
-gguf-runner --model model.gguf --mode repl --allowed-tools read_file,list_dir
-
-# Disable all tools (REPL — enabled by default)
-gguf-runner --model model.gguf --mode repl --allowed-tools none
-```
-
-Available tool names: `read_file`, `list_dir`, `write_file`, `mkdir`, `rmdir`, `shell_list_allowed`, `shell_exec`, `shell_request_allowed`
-
-### Restricting file access
-
-Use `--tool-root` to confine file operations to a specific directory. Without it, the current working directory is used as the root.
-
-```bash
-gguf-runner \
-  --model model.gguf \
-  --mode repl \
-  --tool-root ./my-project
-```
-
-### Allowing shell commands
-
-Shell execution is sandboxed: the model can only run commands you explicitly allowlist.
-
-```bash
-# Allow specific commands on the command line
 gguf-runner --model model.gguf --mode repl \
-  --allow-shell-command cargo \
-  --allow-shell-command git
-
-# Or via environment variable (comma-separated)
-GGUF_ALLOW_SHELL_COMMANDS=cargo,git gguf-runner --model model.gguf --mode repl
+  --tool-root ./my-project \
+  --allow-shell-command cargo --allow-shell-command git
 ```
 
-### Config file
-
-Persistent tool and shell settings can be stored in a TOML config file. `gguf-runner` checks two locations in order, with the project-local file taking precedence:
-
-1. `~/.gguf-runner/config.toml` (user-wide defaults)
-2. `./.gguf-runner/config.toml` (per-project overrides)
+`--tool-root` confines file access to a directory; the working directory is the default.
+`GGUF_ALLOW_SHELL_COMMANDS=cargo,git` sets the same allowlist from the environment. Settings also
+load from `~/.gguf-runner/config.toml` and, with precedence, `./.gguf-runner/config.toml`:
 
 ```toml
-# .gguf-runner/config.toml
-
 [tools]
-# Disable individual tools if needed
 write_file = false
 rmdir = false
 
-[shell]
-# Allowlist shell commands with optional descriptions
-# Descriptions help the model understand when to use each command
-[shell.md]
+[shell.cmd]
 cargo = "Rust build and test tool"
 git = "Version control"
-rg = "Fast grep (ripgrep)"
 ```
 
-### How tool routing works in REPL
+In the REPL, a plain question takes the direct chat path and a prompt that names files,
+directories, or allowed commands takes the agent loop.
 
-In REPL mode with tools enabled, `gguf-runner` inspects each prompt before sending it to the model. Plain conversational questions go directly to a fast chat path. Prompts that clearly need file or shell access (mentioning files, directories, `cargo`, `git`, etc.) go through the full agent loop. This means you can mix plain chat and tool-assisted requests in the same session without configuration changes.
+### Image batches
 
-## Basic Command Pattern
+One model load serves a JSONL manifest of `{id, path, prompt, system_prompt?}` records:
 
 ```bash
-gguf-runner \
-  --model ./your-model.gguf \
-  --prompt "Your question"
+gguf-runner --model ./MiniCPM-V-4_6-Thinking-Q6_K.gguf --image-batch ./images.jsonl > results.jsonl
 ```
 
-Most common options (and what they do):
-- `--mode oneshot|repl`: `oneshot` runs one request and exits. `repl` keeps an interactive prompt loop until you type `/exit` or `/quit`.
-- `--allowed-tools <list>`: Comma-separated tool allowlist, or `all` / `none` (`none` disables all tools).
-  - defaults: `oneshot => none`, `repl => all`
-- `--max-tokens 256`: Maximum number of generated output tokens. Use lower values for short answers and faster test runs.
-- `--context-size 4096`: Sets how much conversation/history the model can keep in context.
-- `--temperature 0.7`: Controls randomness. Lower is more deterministic, higher is more creative/variable.
-- `--threads 8`: Number of CPU threads to use. Usually set this near your available CPU cores.
-- `--think yes|no|hidden`: Controls thinking output for reasoning models (Qwen3, Qwen3.5, etc.).
-  - `yes` — show the model's thinking steps (default for oneshot)
-  - `hidden` — suppress thinking, show only the final answer (default for REPL)
-  - `no` — skip the thinking phase entirely for faster, shorter responses
-- `--show-features`: Prints detected CPU features (compiled vs runtime) and exits.
-- `--show-tokens`: Streams token-level output/diagnostics while generating.
-- `--show-timings`: Prints timing breakdowns so you can inspect performance bottlenecks.
-- `--profiling`: Enables deeper profiling output for performance analysis.
-- `--debug`: Enables additional debug logging/details during execution.
+Paths resolve from the manifest's directory. Results come one JSON object per line in input order;
+a failed record carries `status:"error"`, the batch continues, and the exit status is nonzero.
 
-## Vision Example (Image Input)
-
-For vision-capable models (for example Qwen3-VL / Qwen3.5 multimodal variants):
+### Speech to text
 
 ```bash
-gguf-runner \
-  --model ./Qwen3-VL-2B-Instruct-Q4_K_M.gguf \
-  --image ./regression/IMG_0138.jpg \
-  --prompt "Describe this image."
+gguf-runner --model ./Qwen3-ASR-1.7B-Q8_0.gguf --audio ./speech.wav \
+  --audio-language German --prompt "Project names: Everlock, Balder"
 ```
 
-In REPL mode, attach images with the `/image` command before your prompt:
-
-```
-[you] > /image ./screenshot.png
-[you] > What does this error message say?
-```
-
-If required multimodal tensors/components are missing, the runner fails fast with a clear error.
-
-For an image batch with one text-model and `mmproj` load, pass a JSONL manifest:
-
-```json
-{"id":"scan-001","path":"images/invoice.jpg","prompt":"Extract the invoice total.","system_prompt":"Return only the value and currency."}
-{"id":"scan-002","path":"images/diagram.png","prompt":"Summarize this diagram."}
-```
-
-```bash
-gguf-runner \
-  --model ./Qwen3.5-2B-Q4_K_M.gguf \
-  --image-batch ./images.jsonl > results.jsonl
-```
-
-The complete strict `{id,path,prompt,system_prompt?}` schema is validated before either model is
-loaded. Relative image paths resolve from the manifest directory. Each record gets fresh inference
-state while the loaded model and sidecar remain resident. Results stay in input order and are
-flushed one JSON object per line; failed items produce `status:"error"`, later items continue, and
-the command exits nonzero after the batch if any item failed.
-
-The runner prepares records in bounded chunks of four. Compatible Qwen3-VL/Qwen3.5 images with the
-same preprocessed shape share one vision-encoder token batch; image attention remains isolated and
-the 4096-patch-token cap automatically splits large inputs. Text generation remains independent and
-ordered for every record. Other vision backends and incompatible shapes retain their normal encoder
-path. For short extraction jobs, use a direct prompt and the smallest `--max-tokens` value that
-reliably contains the answer; `--think no` can reduce decoding work for reasoning models.
-
-## Audio Transcription
-
-Qwen3-ASR supports offline transcription of finite audio files. Place the matching
-`mmproj-Qwen3-ASR-*.gguf` sidecar next to the text model; it is discovered automatically.
-
-```bash
-gguf-runner \
-  --model ./Qwen3-ASR-0.6B-Q8_0.gguf \
-  --audio ./speech.wav
-```
-
-`--prompt` is treated as transcription context (for names or domain terms), and
-`--audio-language English` optionally forces a supported language. The transcript is written to
-stdout; progress, debug, and timing output stays on stderr.
-
-Input is RIFF/WAVE with integer PCM (8/16/24/32-bit) or IEEE float (32/64-bit) samples, at any
-channel count and sample rate, including the extensible header that writers use above two channels
-or 16 bits. Any other container converts first:
+The transcript goes to stdout. `--prompt` is the context hint. Other containers convert first:
 
 ```bash
 ffmpeg -i input.mp3 -ar 16000 -ac 1 -c:a pcm_s16le speech.wav
 ```
 
-For a serial offline batch with one model load, pass a JSONL manifest:
+A recording of any length becomes a manifest of short segments, transcribed with one model load:
 
 ```json
-{"id":"meeting-001","path":"audio/meeting.wav","language":"English","context":"Project names: Everlock, Balder"}
-{"id":"meeting-002","path":"audio/interview.wav"}
+{"id":"seg-001","path":"audio/seg-001.wav","language":"German","context":"Project names: Everlock, Balder"}
+{"id":"seg-002","path":"audio/seg-002.wav"}
 ```
 
 ```bash
-gguf-runner \
-  --model ./Qwen3-ASR-0.6B-Q8_0.gguf \
-  --audio-batch ./batch.jsonl > results.jsonl
+gguf-runner --model ./Qwen3-ASR-1.7B-Q8_0.gguf --audio-batch ./batch.jsonl \
+  --context-size 1024 > results.jsonl
 ```
 
-The complete manifest schema is checked before the model is loaded. Audio paths relative to the
-manifest resolve from its directory. Results remain in input order and are flushed one JSON object
-per line; failed items produce `status:"error"`, processing continues, and the command exits
-nonzero after the batch if any item failed. REPL audio is not implemented. Embedded callers can
-reuse one loaded `EmbeddedRuntime` across files via `transcribe_audio(...)`.
+`--context-size` of about `13 * seconds + 700` covers the longest segment and keeps the KV cache
+small.
 
-## Speaker Recognition
-
-A dedicated `speaker_xvector` GGUF can produce speaker embeddings without loading a language
-model. Enrollment is additive: the index retains every observation and rebuilds a quality-weighted
-profile, so later recordings can refine an existing speaker.
+### Speaker recognition
 
 ```bash
-# Stateless embedding
-gguf-runner \
-  --speaker-model ./speaker-xvector.gguf \
-  --speaker-embed \
-  --audio ./alice.wav
+# A voice vector as JSON
+gguf-runner --speaker-model ./speaker-xvector.gguf --speaker-embed --audio ./alice.wav
 
-# Create or refine Alice's profile
-gguf-runner \
-  --speaker-model ./speaker-xvector.gguf \
-  --speaker-index ./team.spkidx \
-  --speaker-enroll alice \
-  --audio ./alice.wav
+# Create or refine a profile
+gguf-runner --speaker-model ./speaker-xvector.gguf --speaker-index ./team.spkidx \
+  --speaker-enroll alice --audio ./alice.wav
 
-# Or reuse output previously saved by --speaker-embed
-gguf-runner \
-  --speaker-index ./team.spkidx \
-  --speaker-enroll alice \
-  --speaker-embedding-input ./alice-embeddings.jsonl
-
-# Open-set identification
-gguf-runner \
-  --speaker-model ./speaker-xvector.gguf \
-  --speaker-index ./team.spkidx \
-  --speaker-identify \
-  --audio ./unknown.wav
+# Who is this?
+gguf-runner --speaker-model ./speaker-xvector.gguf --speaker-index ./team.spkidx \
+  --speaker-identify --audio ./unknown.wav
 ```
 
-The same self-contained path supports verification, candidate-reviewed or guarded automatic
-profile refinement, observation removal, and basic meeting diarization. Existing indexes and
-exported embeddings can be used without loading the speaker model, and diarization can cluster
-unknown voices without an index. WAV is currently the only in-process audio container,
-simultaneous speakers are not separated, and voice matches are not an authentication factor. See
-`docs/speaker-recognition.md` for the complete guide and model contract.
+`--speaker-embedding-input` takes vectors saved from `--speaker-embed` in place of audio, with the
+model unloaded. Verification, profile management, and meeting diarization are in
+[docs/speaker-recognition.md](docs/speaker-recognition.md).
 
-### Audio performance notes
-
-Transcription cost is dominated by the language model, not by audio decoding — roughly 80% prefill
-and 20% decode. Qwen3-ASR turns one second of audio into about 13 prompt tokens, and prefill
-attention grows with the square of that token count, so cost per second of audio climbs with file
-length. Past roughly four minutes of audio, attention rather than matmul is the limit.
-
-Two practical consequences:
-
-- **Long files are disproportionately expensive.** Splitting a long recording into shorter files and
-  running them through `--audio-batch` keeps each context small. The trade is duplicated wording at
-  segment boundaries and no cross-segment context, so pick boundaries on silence where you can.
-- **`--context-size` is worth setting for batch jobs.** The KV cache is sized from the model's
-  context length rather than the prompt, and it is allocated per item. Capping it to what the
-  longest clip actually needs (about `13 * seconds + 700`) avoids repeatedly reserving gigabytes.
-
-Weight quantization also matters more than usual here: prefill batches efficiently for K-quant
-models (Q4_K, Q5_K, Q6_K) but falls back to a per-token path for Q8_0, so a K-quant build of the
-same model prefills noticeably faster. See `docs/performance.md` for measurements.
-
-## Face Detection and Face Embeddings
-
-Two small dedicated GGUFs find the faces in an image and produce one 128-dimensional vector per
-face, without loading a language model. Vectors of the same person are similar across images;
-comparing and grouping them is left to the caller.
+### Faces
 
 ```bash
 gguf-runner \
   --face-detector ./face-yunet-2023mar-f32.gguf \
   --face-model ./face-sface-2021dec-f32.gguf \
-  --face-embed \
-  --image ./a.jpg --image ./b.png
+  --face-embed --image ./a.jpg --image ./b.png
 ```
 
 Output is one JSON line per image with a box, five landmarks, a score, and the vector for every
-face. `--face-detect` returns boxes and landmarks only. See
-[docs/face-recognition.md](docs/face-recognition.md) for the library API, model conversion, and
-limits.
+face; `--face-detect` returns boxes and landmarks.
 
-## Project Scope
-
-- CPU inference only
-- GGUF model files only
-- Focus on clear, readable implementation
-
-## Useful Docs
-
-- Feature coverage: `docs/features.md`
-- Performance history: `docs/performance.md`
-- Tokenizer benchmark flow: `docs/tokenizer-benchmark.md`
-- Module layout: `docs/module-structure.md`
-- Speaker recognition and additive profiles: `docs/speaker-recognition.md`
-- Face detection and face embeddings: `docs/face-recognition.md`
-
-## GGUF Metadata Dump (No Inference)
+### Inspect a GGUF
 
 ```bash
 cargo run --example gguf_dump -- --model ./model.gguf --dump-kv --dump-tensors
 ```
+
+## Scope
+
+- CPU inference on GGUF files
+- One process, with every model and every step inside it
+- A readable implementation
+
+## Docs
+
+- [docs/features.md](docs/features.md): model families, tensor types, platform support
+- [docs/performance.md](docs/performance.md): measurements per host and kernel
+- [docs/downloading-models.md](docs/downloading-models.md): download and conversion commands
+- [docs/embedded-tools.md](docs/embedded-tools.md): tool calling from the library
+- [docs/rag.md](docs/rag.md): retrieval over embedded documents
+- [docs/speaker-recognition.md](docs/speaker-recognition.md): speaker embeddings, profiles, diarization
+- [docs/face-recognition.md](docs/face-recognition.md): face detection and embeddings
+- [docs/module-structure.md](docs/module-structure.md): module layout
+- [docs/tokenizer-benchmark.md](docs/tokenizer-benchmark.md): tokenizer benchmark flow
 
 Suggestions and PRs are welcome.

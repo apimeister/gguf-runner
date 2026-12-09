@@ -4,6 +4,26 @@ Examples:
 - `wget https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf`
 - `wget https://huggingface.co/unsloth/Qwen3-Coder-Next-GGUF/resolve/main/Qwen3-Coder-Next-Q4_K_M.gguf`
 
+## MiniCPM-V 4.6 Thinking (text, tools, images)
+
+```bash
+wget https://huggingface.co/openbmb/MiniCPM-V-4.6-Thinking-gguf/resolve/main/MiniCPM-V-4_6-Thinking-Q6_K.gguf
+wget -O mmproj-MiniCPM-V-4_6-Thinking-F16.gguf \
+  https://huggingface.co/openbmb/MiniCPM-V-4.6-Thinking-gguf/resolve/main/mmproj-model-f16.gguf
+```
+
+The language model is 630 MB and the vision sidecar 1.1 GB. The sidecar's local name carries the
+model name, which is how discovery pairs the two files in one directory.
+
+## Qwen3-ASR 1.7B (speech to text)
+
+```bash
+wget https://huggingface.co/ggml-org/Qwen3-ASR-1.7B-GGUF/resolve/main/Qwen3-ASR-1.7B-Q8_0.gguf
+wget https://huggingface.co/ggml-org/Qwen3-ASR-1.7B-GGUF/resolve/main/mmproj-Qwen3-ASR-1.7B-Q8_0.gguf
+```
+
+The audio sidecar sits next to the model file and is found by name.
+
 ## Face detector and face encoder
 
 Face actions use two dedicated GGUFs passed with `--face-detector` and `--face-model`; they do not
@@ -36,9 +56,12 @@ the contracts.
 
 Speaker recognition actions that consume audio use a dedicated `speaker_xvector` GGUF passed with
 `--speaker-model`; they do not use the language model or a multimodal sidecar. Existing indexes and
-exported embeddings can be queried or updated without loading that GGUF. The project does not
-currently bundle or name a pretrained checkpoint. A compatible model must implement the metadata,
-tensor, and audio-frontend contract documented in [Speaker Recognition](speaker-recognition.md).
+exported embeddings can be queried or updated without loading that GGUF. The model in use is
+SpeechBrain's VoxCeleb x-vector, `speechbrain/spkrec-xvect-voxceleb` (Apache-2.0), converted to the
+`speaker_xvector` layout: five TDNN layers over 24 mel bins at 16 kHz, statistics pooling, and one
+segment layer that yields a 512-dimensional vector, 16.8 MB as F32, with its thresholds in the
+GGUF metadata. A compatible model implements the metadata, tensor, and audio-frontend contract
+documented in [Speaker Recognition](speaker-recognition.md).
 
 Renaming an ONNX, ECAPA-TDNN, or other speaker model to `.gguf` is not sufficient. Its weights must
 be converted to the documented `speaker_xvector` layout, and its training frontend must match the
