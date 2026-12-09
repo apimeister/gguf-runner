@@ -1,4 +1,6 @@
-use super::image_request::{ImageRequestLimits, ImageRequestSettings, PlannedImageRequest};
+use super::image_request::{
+    ImageRequestLimits, ImageRequestSettings, ImageViewCache, PlannedImageRequest,
+};
 use crate::app::events::{
     RuntimeEvent, RuntimeEventCallback, RuntimePhase, RuntimeProgress, emit_runtime_event,
 };
@@ -1569,6 +1571,8 @@ pub(crate) struct ModelRuntime {
     mmproj_candidates: Vec<String>,
     vision_encoder: Option<Arc<VisionEncoder>>,
     preencoded_image_embeddings: HashMap<String, MediaEmbeddingSequence>,
+    /// Views of the image this runtime encoded last, for follow-up requests.
+    image_view_cache: ImageViewCache,
     audio_encoder: Option<AudioEncoder>,
     document_encoder: Option<DocumentEncoder>,
     rag_index: Option<RagIndex>,
@@ -1599,6 +1603,7 @@ impl ModelRuntime {
             mmproj_candidates: self.mmproj_candidates.clone(),
             vision_encoder: self.vision_encoder.clone(),
             preencoded_image_embeddings: HashMap::new(),
+            image_view_cache: ImageViewCache::default(),
             audio_encoder: None,
             document_encoder: None,
             rag_index: None,
@@ -2768,6 +2773,7 @@ impl ModelRuntime {
             mmproj_candidates: Vec::new(),
             vision_encoder: None,
             preencoded_image_embeddings: HashMap::new(),
+            image_view_cache: ImageViewCache::default(),
             audio_encoder: None,
             document_encoder: None,
             rag_index: None,
@@ -2902,6 +2908,7 @@ impl ModelRuntime {
             mmproj_candidates: Vec::new(),
             vision_encoder: None,
             preencoded_image_embeddings: HashMap::new(),
+            image_view_cache: ImageViewCache::default(),
             audio_encoder: None,
             document_encoder: None,
             rag_index: None,
@@ -3192,6 +3199,7 @@ impl ModelRuntime {
             mmproj_candidates,
             vision_encoder: vision_encoder.map(Arc::new),
             preencoded_image_embeddings: HashMap::new(),
+            image_view_cache: ImageViewCache::default(),
             audio_encoder,
             document_encoder,
             rag_index,
@@ -4079,7 +4087,7 @@ impl ModelRuntime {
                 let encoder = self.vision_encoder.as_ref().ok_or_else(|| {
                     "grouped image views require an initialized vision encoder".to_string()
                 })?;
-                let prepared = planned.encode(encoder)?;
+                let prepared = planned.encode(encoder, &mut self.image_view_cache)?;
                 if self.settings.debug_mode {
                     emit_debug_line(
                         event_callback,

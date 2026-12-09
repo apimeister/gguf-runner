@@ -4,6 +4,8 @@ use crate::engine::kernels::{
     axpy_inplace, dot_f32_simd, matmul_quantized, matmul_quantized_rows, scale_slice_inplace,
 };
 use crate::engine::profiling::{PROF_SSM_NS, prof_end, prof_start};
+#[cfg(target_arch = "x86_64")]
+use crate::engine::switches::use_x86_avx2_fma;
 use crate::engine::switches::{
     par_matmul_chunk_rows, par_matmul_min_rows, par_qwen3next_min_heads,
 };
@@ -280,6 +282,151 @@ pub(crate) fn softmax(x: &mut [f32], size: usize) {
     }
 }
 
+/// `exp(x)` in eight lanes, `x` clamped to [-88, 88]: the range reduction and
+/// degree-5 polynomial of the NEON kernels in this file.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn exp_avx2(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    let one = _mm256_set1_ps(1.0);
+    let x = _mm256_min_ps(
+        _mm256_max_ps(x, _mm256_set1_ps(-88.0)),
+        _mm256_set1_ps(88.0),
+    );
+    let n = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm256_mul_ps(
+        x,
+        _mm256_set1_ps(std::f32::consts::LOG2_E),
+    ));
+    let r = _mm256_fnmadd_ps(
+        n,
+        _mm256_set1_ps(-2.121_944_4e-4),
+        _mm256_fnmadd_ps(n, _mm256_set1_ps(0.693_359_4), x),
+    );
+    let mut poly = _mm256_fmadd_ps(r, _mm256_set1_ps(1.0 / 120.0), _mm256_set1_ps(1.0 / 24.0));
+    poly = _mm256_fmadd_ps(r, poly, _mm256_set1_ps(1.0 / 6.0));
+    poly = _mm256_fmadd_ps(r, poly, _mm256_set1_ps(0.5));
+    poly = _mm256_fmadd_ps(r, poly, one);
+    poly = _mm256_fmadd_ps(r, poly, one);
+    let two_to_n = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_add_epi32(
+        _mm256_cvtps_epi32(n),
+        _mm256_set1_epi32(127),
+    )));
+    _mm256_mul_ps(poly, two_to_n)
+}
+
+/// `1 / (1 + exp(-x))` in eight lanes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn sigmoid_avx2(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    let one = _mm256_set1_ps(1.0);
+    _mm256_div_ps(
+        one,
+        _mm256_add_ps(one, exp_avx2(_mm256_sub_ps(_mm256_setzero_ps(), x))),
+    )
+}
+
+/// The leading whole vectors of `silu_and_mul_inplace`; returns their length.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn silu_and_mul_avx2(hb: &mut [f32], hb2: &[f32]) -> usize {
+    use std::arch::x86_64::*;
+    let (values, _) = hb.as_chunks_mut::<8>();
+    let (gates, _) = hb2.as_chunks::<8>();
+    let done = values.len().min(gates.len()) * 8;
+    for (value, gate) in values.iter_mut().zip(gates) {
+        // SAFETY: both arrays hold eight values.
+        unsafe {
+            let v = _mm256_loadu_ps(value.as_ptr());
+            let gate = _mm256_loadu_ps(gate.as_ptr());
+            _mm256_storeu_ps(
+                value.as_mut_ptr(),
+                _mm256_mul_ps(_mm256_mul_ps(v, gate), sigmoid_avx2(v)),
+            );
+        }
+    }
+    done
+}
+
+/// The leading whole vectors of `sigmoid_mul_inplace`; returns their length.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn sigmoid_mul_avx2(dst: &mut [f32], gate: &[f32]) -> usize {
+    use std::arch::x86_64::*;
+    let (values, _) = dst.as_chunks_mut::<8>();
+    let (gates, _) = gate.as_chunks::<8>();
+    let done = values.len().min(gates.len()) * 8;
+    for (value, gate) in values.iter_mut().zip(gates) {
+        // SAFETY: both arrays hold eight values.
+        unsafe {
+            let d = _mm256_loadu_ps(value.as_ptr());
+            let g = _mm256_loadu_ps(gate.as_ptr());
+            _mm256_storeu_ps(value.as_mut_ptr(), _mm256_mul_ps(d, sigmoid_avx2(g)));
+        }
+    }
+    done
+}
+
+/// The leading whole vectors of `silu_inplace`; returns their length.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn silu_avx2(x: &mut [f32]) -> usize {
+    use std::arch::x86_64::*;
+    let (values, _) = x.as_chunks_mut::<8>();
+    for value in values.iter_mut() {
+        // SAFETY: the array holds eight values.
+        unsafe {
+            let v = _mm256_loadu_ps(value.as_ptr());
+            _mm256_storeu_ps(value.as_mut_ptr(), _mm256_mul_ps(v, sigmoid_avx2(v)));
+        }
+    }
+    values.len() * 8
+}
+
+/// The leading whole vectors of the scaling loop of `ssm_norm_silu_head`;
+/// returns their length.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn ssm_norm_silu_avx2(out_h: &mut [f32], z_h: &[f32], ssm_norm: &[f32], inv: f32) -> usize {
+    use std::arch::x86_64::*;
+    let (outs, _) = out_h.as_chunks_mut::<8>();
+    let (zs, _) = z_h.as_chunks::<8>();
+    let (norms, _) = ssm_norm.as_chunks::<8>();
+    let done = outs.len().min(zs.len()).min(norms.len()) * 8;
+    let inv = _mm256_set1_ps(inv);
+    let zero = _mm256_setzero_ps();
+    for ((out, z), norm) in outs.iter_mut().zip(zs).zip(norms) {
+        // SAFETY: the three arrays hold eight values each.
+        unsafe {
+            let z = _mm256_loadu_ps(z.as_ptr());
+            let scaled = _mm256_mul_ps(
+                _mm256_loadu_ps(norm.as_ptr()),
+                _mm256_mul_ps(_mm256_loadu_ps(out.as_ptr()), inv),
+            );
+            let value = _mm256_mul_ps(scaled, _mm256_mul_ps(z, sigmoid_avx2(z)));
+            // `value - value` is zero for a finite lane and NaN otherwise.
+            let finite = _mm256_cmp_ps::<_CMP_EQ_OQ>(_mm256_sub_ps(value, value), zero);
+            _mm256_storeu_ps(out.as_mut_ptr(), _mm256_and_ps(value, finite));
+        }
+    }
+    done
+}
+
+/// `x[i] = siluf(x[i])`.
+pub(crate) fn silu_inplace(x: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    let done = if use_x86_avx2_fma() {
+        unsafe { silu_avx2(x) }
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
+    for v in &mut x[done..] {
+        *v = siluf(*v);
+    }
+}
+
 /// Fused SiLU-and-multiply: `hb[i] = silu(hb[i]) * hb2[i]` for all i.
 /// aarch64: vectorized with a degree-5 polynomial exp approximation (4 elements/iteration).
 /// Other: scalar fallback using libm expf.
@@ -339,8 +486,17 @@ pub(crate) fn silu_and_mul_inplace(hb: &mut [f32], hb2: &[f32]) {
         }
         return;
     }
+    #[cfg(target_arch = "x86_64")]
+    let done = if use_x86_avx2_fma() {
+        unsafe { silu_and_mul_avx2(hb, hb2) }
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
     #[allow(unreachable_code)]
-    for (h, &g) in hb.iter_mut().zip(hb2.iter()) {
+    let done = 0;
+    #[allow(unreachable_code)]
+    for (h, &g) in hb[done..].iter_mut().zip(hb2[done..].iter()) {
         let v = *h;
         *h = (v / (1.0_f32 + (-v).exp())) * g;
     }
@@ -395,8 +551,17 @@ pub(crate) fn sigmoid_mul_inplace(dst: &mut [f32], gate: &[f32]) {
         }
         return;
     }
+    #[cfg(target_arch = "x86_64")]
+    let done = if use_x86_avx2_fma() {
+        unsafe { sigmoid_mul_avx2(dst, gate) }
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
     #[allow(unreachable_code)]
-    for (d, &g) in dst.iter_mut().zip(gate.iter()) {
+    let done = 0;
+    #[allow(unreachable_code)]
+    for (d, &g) in dst[done..].iter_mut().zip(gate[done..].iter()) {
         let s = 1.0_f32 / (1.0_f32 + (-g).exp());
         *d = finite_or_zero(*d * s);
     }
@@ -482,7 +647,15 @@ fn ssm_norm_silu_head(out_h: &mut [f32], z_h: &[f32], ssm_norm: &[f32], eps: f32
         ss += out_h[i] * out_h[i];
     }
     let inv = 1.0 / (ss / head_dim as f32 + eps).sqrt();
-    for i in 0..head_dim {
+    #[cfg(target_arch = "x86_64")]
+    let done = if use_x86_avx2_fma() {
+        unsafe { ssm_norm_silu_avx2(out_h, z_h, ssm_norm, inv) }
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
+    for i in done..head_dim {
         out_h[i] = finite_or_zero(ssm_norm[i] * (out_h[i] * inv) * siluf(z_h[i]));
     }
 }
@@ -805,8 +978,9 @@ fn qwen3next_linear_attention_projected_state(
         if !acc.is_finite() {
             acc = 0.0;
         }
-        s.ssm_conv[c] = siluf(acc);
+        s.ssm_conv[c] = acc;
     }
+    silu_inplace(&mut s.ssm_conv[..conv_dim]);
 
     if hist_steps > 0 {
         if hist_steps > 1 {
@@ -975,6 +1149,78 @@ pub(crate) fn matmul_f32_embeddings(
         for r in 0..rows {
             let row = &emb[r * cols..(r + 1) * cols];
             logits[r] = dot_f32_simd(row, &x[..cols]);
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod x86_activation_tests {
+    use super::{
+        finite_or_zero, sigmoid_mul_inplace, sigmoidf, silu_and_mul_inplace, silu_inplace, siluf,
+        ssm_norm_silu_head,
+    };
+
+    /// 37 values: four whole vectors and a scalar tail, from deep saturation
+    /// on both sides through zero.
+    fn inputs() -> Vec<f32> {
+        let mut values: Vec<f32> = (0..31).map(|i| (i as f32 - 15.0) * 0.83).collect();
+        values.extend([0.0, -0.0, 95.0, -95.0, 1e-6, -1e-6]);
+        values
+    }
+
+    fn close(got: f32, want: f32) -> bool {
+        (got - want).abs() <= 1e-5 * want.abs().max(1.0)
+    }
+
+    #[test]
+    fn avx2_activations_match_the_scalar_formulas() {
+        let x = inputs();
+        let gate: Vec<f32> = x.iter().rev().map(|v| v * 0.5 + 0.25).collect();
+
+        let mut silu = x.clone();
+        silu_inplace(&mut silu);
+        let mut silu_mul = x.clone();
+        silu_and_mul_inplace(&mut silu_mul, &gate);
+        let mut sigmoid_mul = gate.clone();
+        sigmoid_mul_inplace(&mut sigmoid_mul, &x);
+        for i in 0..x.len() {
+            assert!(close(silu[i], siluf(x[i])), "silu({}) = {}", x[i], silu[i]);
+            let want = siluf(x[i]) * gate[i];
+            assert!(
+                close(silu_mul[i], want),
+                "silu_and_mul at {i}: {}",
+                silu_mul[i]
+            );
+            let want = gate[i] * sigmoidf(x[i]);
+            assert!(
+                close(sigmoid_mul[i], want),
+                "sigmoid_mul at {i}: {}",
+                sigmoid_mul[i]
+            );
+        }
+    }
+
+    #[test]
+    fn avx2_ssm_norm_silu_matches_the_scalar_formula_and_zeroes_non_finite_lanes() {
+        let z = inputs();
+        let norm: Vec<f32> = z.iter().map(|v| 1.0 + v * 0.01).collect();
+        let mut start: Vec<f32> = z.iter().map(|v| v * 0.3 - 0.7).collect();
+        start[3] = f32::INFINITY;
+        let eps = 1e-6f32;
+        // The infinite entry makes the head's RMS infinite: every finite lane
+        // scales to zero and the infinite one to NaN, which is zeroed.
+        let mut got = start.clone();
+        ssm_norm_silu_head(&mut got, &z, &norm, eps);
+        assert!(got.iter().all(|v| *v == 0.0), "{got:?}");
+
+        start[3] = 0.4;
+        let mut got = start.clone();
+        ssm_norm_silu_head(&mut got, &z, &norm, eps);
+        let ss: f32 = start.iter().map(|v| v * v).sum();
+        let inv = 1.0 / (ss / start.len() as f32 + eps).sqrt();
+        for i in 0..z.len() {
+            let want = finite_or_zero(norm[i] * (start[i] * inv) * siluf(z[i]));
+            assert!(close(got[i], want), "lane {i}: got {}, want {want}", got[i]);
         }
     }
 }

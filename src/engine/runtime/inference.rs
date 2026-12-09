@@ -15,6 +15,8 @@ use crate::engine::kernels::{
 use crate::engine::profiling::{
     PROF_ATTN_NS, PROF_FFN_NS, PROF_MOE_NS, PROF_SSM_NS, prof_end, prof_start,
 };
+#[cfg(target_arch = "x86_64")]
+use crate::engine::switches::use_x86_avx512f;
 use crate::engine::switches::{
     KvCacheMode as SwitchKvCacheMode, kv_cache_mode, layer_debug_enabled, layer_debug_pos,
     par_attn_min_heads,
@@ -1268,6 +1270,122 @@ fn dot_turboquant_head_scalar(
     acc
 }
 
+/// Whether the AVX-512 head kernels can read this cached head: they take 16
+/// elements per step, so the head starts and ends on a 16-element boundary of
+/// both packed arrays.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn turboquant_head_fits_avx512(head_size: usize, cache: &TurboquantHeadRead<'_>) -> bool {
+    use_x86_avx512f()
+        && head_size.is_multiple_of(16)
+        && cache.elem_offset.is_multiple_of(16)
+        && cache.base.len() >= (cache.elem_offset + head_size) / 4
+        && cache.sign.len() >= (cache.elem_offset + head_size) / 8
+}
+
+/// Lane `i` holds the centroid of the `i`-th 2-bit code of `word`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn turboquant_centroids16_avx512(word: u32) -> std::arch::x86_64::__m512 {
+    use std::arch::x86_64::*;
+    let shifts = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+    let [c0, c1, c2, c3] = TURBOQUANT_CENTROIDS;
+    let centroids = _mm512_setr_ps(
+        c0, c1, c2, c3, c0, c1, c2, c3, c0, c1, c2, c3, c0, c1, c2, c3,
+    );
+    let codes = _mm512_and_si512(
+        _mm512_srlv_epi32(_mm512_set1_epi32(word as i32), shifts),
+        _mm512_set1_epi32(0b11),
+    );
+    _mm512_permutexvar_ps(codes, centroids)
+}
+
+/// `dot_turboquant_head_scalar`, 16 elements per step. The cached scale and
+/// the residual scale multiply the finished sums.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn dot_turboquant_head_avx512(
+    q_rotated: &[f32],
+    q_residual_proj: &[f32],
+    cache: TurboquantHeadRead<'_>,
+) -> f32 {
+    use std::arch::x86_64::*;
+    let n = q_rotated.len();
+    let base = cache.base.as_ptr().add(cache.elem_offset / 4);
+    let sign = cache.sign.as_ptr().add(cache.elem_offset / 8);
+    let mut acc = 0.0f32;
+    if cache.scale != 0.0 {
+        let mut sum = _mm512_setzero_ps();
+        for j in (0..n).step_by(16) {
+            let word = (base.add(j / 4) as *const u32).read_unaligned();
+            sum = _mm512_fmadd_ps(
+                _mm512_loadu_ps(q_rotated.as_ptr().add(j)),
+                turboquant_centroids16_avx512(u32::from_le(word)),
+                sum,
+            );
+        }
+        acc += cache.scale * _mm512_reduce_add_ps(sum);
+    }
+    let residual_scale = turboquant_residual_scale(n, cache.residual_norm);
+    if residual_scale != 0.0 {
+        let zero = _mm512_setzero_ps();
+        let mut sum = zero;
+        for j in (0..n).step_by(16) {
+            let positive = u16::from_le((sign.add(j / 8) as *const u16).read_unaligned());
+            let q = _mm512_loadu_ps(q_residual_proj.as_ptr().add(j));
+            sum = _mm512_add_ps(sum, _mm512_mask_sub_ps(q, !positive, zero, q));
+        }
+        acc += residual_scale * _mm512_reduce_add_ps(sum);
+    }
+    acc
+}
+
+/// `axpy_turboquant_head_scalar`, 16 elements per step.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn axpy_turboquant_head_avx512(
+    base_accum: &mut [f32],
+    residual_accum: &mut [f32],
+    a: f32,
+    cache: TurboquantHeadRead<'_>,
+) {
+    use std::arch::x86_64::*;
+    let n = base_accum.len();
+    let base = cache.base.as_ptr().add(cache.elem_offset / 4);
+    let sign = cache.sign.as_ptr().add(cache.elem_offset / 8);
+    if cache.scale != 0.0 {
+        let scale = _mm512_set1_ps(a * cache.scale);
+        for j in (0..n).step_by(16) {
+            let word = (base.add(j / 4) as *const u32).read_unaligned();
+            let dst = base_accum.as_mut_ptr().add(j);
+            _mm512_storeu_ps(
+                dst,
+                _mm512_fmadd_ps(
+                    turboquant_centroids16_avx512(u32::from_le(word)),
+                    scale,
+                    _mm512_loadu_ps(dst),
+                ),
+            );
+        }
+    }
+    let residual_scale = a * turboquant_residual_scale(n, cache.residual_norm);
+    if residual_scale != 0.0 {
+        let plus = _mm512_set1_ps(residual_scale);
+        let minus = _mm512_set1_ps(-residual_scale);
+        for j in (0..n).step_by(16) {
+            let positive = u16::from_le((sign.add(j / 8) as *const u16).read_unaligned());
+            let dst = residual_accum.as_mut_ptr().add(j);
+            _mm512_storeu_ps(
+                dst,
+                _mm512_add_ps(
+                    _mm512_loadu_ps(dst),
+                    _mm512_mask_blend_ps(positive, minus, plus),
+                ),
+            );
+        }
+    }
+}
+
 fn dot_turboquant_head(
     q_rotated: &[f32],
     q_residual_proj: &[f32],
@@ -1276,6 +1394,12 @@ fn dot_turboquant_head(
     #[cfg(target_arch = "aarch64")]
     unsafe {
         return dot_turboquant_head_neon(q_rotated, q_residual_proj, cache);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if q_residual_proj.len() == q_rotated.len()
+        && turboquant_head_fits_avx512(q_rotated.len(), &cache)
+    {
+        return unsafe { dot_turboquant_head_avx512(q_rotated, q_residual_proj, cache) };
     }
     #[allow(unreachable_code)]
     dot_turboquant_head_scalar(q_rotated, q_residual_proj, cache)
@@ -1314,6 +1438,13 @@ fn axpy_turboquant_head(
     #[cfg(target_arch = "aarch64")]
     unsafe {
         axpy_turboquant_head_neon(base_accum, residual_accum, a, cache);
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if residual_accum.len() == base_accum.len()
+        && turboquant_head_fits_avx512(base_accum.len(), &cache)
+    {
+        unsafe { axpy_turboquant_head_avx512(base_accum, residual_accum, a, cache) };
         return;
     }
     #[allow(unreachable_code)]
@@ -4611,6 +4742,77 @@ mod tests {
         }
         for (got, want) in neon_residual.iter().zip(scalar_residual.iter()) {
             assert!((got - want).abs() < 1e-5);
+        }
+    }
+
+    /// Model shape of the embedded Qwen3.5 head (256 values) at an offset that
+    /// is not the first row, with a zero base scale and a zero residual norm
+    /// among the cases.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn turboquant_avx512_matches_scalar() {
+        use super::{
+            axpy_turboquant_head_avx512, dot_turboquant_head_avx512, turboquant_head_fits_avx512,
+        };
+        if !crate::engine::switches::use_x86_avx512f() {
+            eprintln!("turboquant avx512 kernels: this CPU has no AVX-512F, nothing compared");
+            return;
+        }
+        let head_size = 256usize;
+        let elem_offset = 3 * 256usize;
+        let mut base = vec![0u8; (elem_offset + head_size).div_ceil(4)];
+        let mut sign = vec![0u8; (elem_offset + head_size).div_ceil(8)];
+        let q_rotated = (0..head_size)
+            .map(|i| ((i as f32 * 0.17).sin() * 0.75) + 0.1)
+            .collect::<Vec<_>>();
+        let q_residual = (0..head_size)
+            .map(|i| ((i as f32 * 0.11).cos() * 0.5) - 0.2)
+            .collect::<Vec<_>>();
+        let mut state = 0x7AB1_E5C0_DE00_0001u64;
+        for i in 0..head_size {
+            state = splitmix64(state);
+            set_q2_at(&mut base, elem_offset + i, (state & 0b11) as u8);
+            set_sign_bit(&mut sign, elem_offset + i, (state >> 7) & 1 != 0);
+        }
+
+        for (scale, residual_norm) in [(0.37f32, 0.21f32), (0.0, 0.21), (0.37, 0.0)] {
+            let cache = TurboquantHeadRead {
+                base: &base,
+                sign: &sign,
+                elem_offset,
+                scale,
+                residual_norm,
+            };
+            assert!(turboquant_head_fits_avx512(head_size, &cache));
+
+            let want = dot_turboquant_head_scalar(&q_rotated, &q_residual, cache);
+            let got = unsafe { dot_turboquant_head_avx512(&q_rotated, &q_residual, cache) };
+            assert!(
+                (want - got).abs() < 1e-4,
+                "dot scale={scale} residual_norm={residual_norm}: got {got}, want {want}"
+            );
+
+            let start = (0..head_size)
+                .map(|i| (i as f32 * 0.05).sin())
+                .collect::<Vec<_>>();
+            let (mut want_base, mut want_residual) = (start.clone(), start.clone());
+            let (mut got_base, mut got_residual) = (start.clone(), start.clone());
+            axpy_turboquant_head_scalar(&mut want_base, &mut want_residual, 0.63, cache);
+            unsafe {
+                axpy_turboquant_head_avx512(&mut got_base, &mut got_residual, 0.63, cache);
+            }
+            for (i, (got, want)) in got_base.iter().zip(&want_base).enumerate() {
+                assert!(
+                    (got - want).abs() < 1e-5,
+                    "base[{i}]: got {got}, want {want}"
+                );
+            }
+            for (i, (got, want)) in got_residual.iter().zip(&want_residual).enumerate() {
+                assert!(
+                    (got - want).abs() < 1e-5,
+                    "residual[{i}]: got {got}, want {want}"
+                );
+            }
         }
     }
 }

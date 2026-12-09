@@ -45,6 +45,18 @@ pub(crate) struct PlannedImageSource {
     limits: ImageSourceLimits,
 }
 
+/// Everything the prepared views of a source are a function of. Two sources
+/// with equal keys yield the same view tensors, so an encoder yields the same
+/// embeddings for them.
+#[derive(Debug, PartialEq)]
+pub(crate) struct ImageSourceKey {
+    bytes: Vec<u8>,
+    geometry: ImageSourcePlan,
+    profile: ImagePreprocessProfile,
+    encoding: ImageViewEncoding,
+    orientation: Orientation,
+}
+
 #[derive(Debug)]
 pub(crate) struct DecodedImageSource {
     plan: ImageViewGroupPlan,
@@ -329,6 +341,29 @@ impl PlannedImageSource {
 
     pub(crate) fn snapshot_bytes(&self) -> usize {
         self.bytes.capacity()
+    }
+
+    pub(crate) fn key(&self) -> ImageSourceKey {
+        ImageSourceKey {
+            bytes: self.bytes.clone(),
+            geometry: self.plan.geometry.clone(),
+            profile: self.plan.profile,
+            encoding: self.plan.encoding,
+            orientation: self.orientation,
+        }
+    }
+
+    /// `self.key() == *key`, without copying the snapshot.
+    pub(crate) fn has_key(&self, key: &ImageSourceKey) -> bool {
+        self.bytes == key.bytes
+            && self.plan.geometry == key.geometry
+            && self.plan.profile == key.profile
+            && self.plan.encoding == key.encoding
+            && self.orientation == key.orientation
+    }
+
+    pub(crate) fn into_plan(self) -> ImageViewGroupPlan {
+        self.plan
     }
 
     pub(crate) fn decode(self) -> Result<DecodedImageSource, String> {

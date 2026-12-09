@@ -1,5 +1,7 @@
 use crate::engine::io::{find_gguf_tensor, find_gguf_tensor_names_with_any_prefix};
-use crate::engine::kernels::{dequantize_tensor, get_block_size, get_type_size};
+use crate::engine::kernels::{
+    dequantize_tensor, get_block_size, get_type_size, matmul_int8_rows_supported,
+};
 use crate::engine::types::{
     Config, GGML_TYPE_F32, GGUFFile, GgmlType, Gguftensor, MultimodalBackend, MultimodalWeights,
     QuantizedTensor, TransformerWeights,
@@ -704,12 +706,20 @@ pub(crate) fn init_weights_from_gguf(
         if debug_mode {
             eprintln!("Using tied embeddings for output projection");
         }
-        wcls_is_embed = true;
-        QuantizedTensor {
-            data_offset: usize::MAX,
-            ttype: GgmlType(GGML_TYPE_F32),
-            rows: p.vocab_size,
-            cols: p.dim,
+        // Where this CPU has a multi-row int8 kernel for the stored embedding
+        // type, the stored rows are the output matrix: a token's logits read
+        // the tensor as it is in the file. Elsewhere they read the F32 copy.
+        let stored = load_tensor_quantized(gguf, "token_embd.weight", p.vocab_size, p.dim)?;
+        if matmul_int8_rows_supported(&stored) {
+            stored
+        } else {
+            wcls_is_embed = true;
+            QuantizedTensor {
+                data_offset: usize::MAX,
+                ttype: GgmlType(GGML_TYPE_F32),
+                rows: p.vocab_size,
+                cols: p.dim,
+            }
         }
     };
 

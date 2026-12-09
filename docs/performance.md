@@ -141,6 +141,76 @@ thermal caveat recorded for the audio work:
 The Qwen3.5-2B spread came from a machine already warm from the preceding runs. Treat single rows
 in this table as order-of-magnitude indicators.
 
+## x86-64 Kernels (2026-12-09, lnx-9700-64g)
+
+Host `lnx-9700-64g`: AMD Ryzen 7 PRO 8700GE, 8 cores / 16 threads, AVX-512 with VNNI, 1 MiB L2 per
+core, 16 MiB shared L3, dual-channel DDR5. Model: `MiniCPM-V-4_6-Thinking-Q6_K.gguf` with its F16
+sidecar. The CLI is an `x86-64-v4` release build. The host runs a photo captioning job; every
+figure is a single trial at `SCHED_IDLE` inside that job's 60-second pause between photos.
+
+### Runs
+
+`text` is `png_to_jpeg_v1` with `--max-tokens 200 --context-size 4096 --temperature 0`. `long` is
+the first 6,000 bytes of this file plus a one-line question (about 3,500 prompt tokens) with
+`--max-tokens 64 --context-size 8192`. `image` is `image_v1` with `--max-tokens 1
+--context-size 16384`: 10 views, 640 image tokens. Decode figures are `transformer_total /
+forward_passes` from `--profiling`.
+
+| run | measure | rev 383e992 | this revision |
+|---|---|---:|---:|
+| text, 16 threads | decode, ms per token | 47.1 | 21.9 |
+| text, 16 threads | CPU seconds, whole run | 127.5 | 61.9 |
+| text, 8 threads | decode, ms per token | | 21.8 |
+| text, 8 threads | CPU seconds, whole run | | 35.1 |
+| long | whole run, seconds | 121.3 | 34.3 |
+| long | decode, ms per token | 141.9 | 25.2 |
+| image, 16 threads | whole run, seconds | 87.4 | 38.3 |
+| image, 16 threads | CPU seconds, whole run | 817.8 | 470.2 |
+| image, 8 threads | whole run, seconds | | 37.3 |
+| image, 8 threads | CPU seconds, whole run | | 253.1 |
+
+The `long` run at rev 383e992 lasts past the pause and shares the CPUs with the photo job for its
+second half, which includes its decode phase.
+
+Three questions about one image through `EmbeddedRuntime::generate_with_image` (no-think mode, the
+same 10-view image) take 31.7 s, 5.3 s, and 5.4 s: the first call encodes the image, the next two
+take its views from the runtime's `ImageViewCache`.
+
+### What the x86-64 paths do
+
+- **Tied output head.** A model without `output.weight` multiplies the stored K-quant
+  `token_embd.weight` through the multi-row int8 kernel on CPUs with VNNI: 208 MB per token for
+  this model. Other CPUs multiply the 1,016 MB F32 copy that also serves embedding lookups. With
+  the F32 head and every other path of this revision, `text` decodes at 34.5 ms per token.
+- **Q6_K int8 kernel.** `vec_dot_q6_k_4rows_x86_vnni_prequant!` unpacks 32 weights per step,
+  multiplies them with one 256-bit `vpdpbusd`, and accumulates scaled floats in eight lanes per
+  row; a row leaves the vector registers once, at its end. The AVX-VNNI and AVX-512-VNNI kernels
+  share that body.
+- **KV-cache attention.** `dot_turboquant_head_avx512` and `axpy_turboquant_head_avx512` decode
+  16 two-bit codes and 16 sign bits per step on CPUs with AVX-512F.
+- **Batched matmul.** `matmul_quantized_batch_dequantized` gives each task a band of weight rows
+  whose F32 tile stays in L2, walks a shared block of activation rows that stays in L3, and takes
+  one weight row against four activation rows per kernel call (`dot_f32_avx2_1x4_ptr`). Each
+  result has the bits of one `dot_f32_simd` call. Vision encoders and K-quant prefill use it.
+- **Activations.** `silu_and_mul_inplace`, `sigmoid_mul_inplace`, the SSM convolution SiLU, and
+  the SSM head norm use an AVX2 `exp` with the range reduction and degree-5 polynomial of the
+  NEON kernels.
+
+### Where the time goes
+
+- **Decode** streams 616 MB of Q6_K weights per token (408 MB for the layers, 208 MB for the
+  head) and is bound by memory.
+- **Threads**: one thread per core matches two on wall time for `text` and for `image`, at 35
+  against 62 and 253 against 470 CPU seconds.
+- **Image run**: model load takes 2 s, the vision encoder 24 s with 14 to 15 CPUs busy, and the
+  language-model prefill of the 700 image and prompt tokens 9 s with 9 CPUs busy. Encoder
+  self-attention (`encoder_self_attention_portable`: 72-wide dots and a scalar `expf` per key)
+  accounts for 110 of the run's 470 CPU seconds.
+- **Greedy output** follows the float summation order of the kernels: this revision and rev
+  383e992 produce different continuations of the same prompt on this host, and the int8 head
+  leaves the `text` continuation unchanged against the F32 head. AArch64 arithmetic is the same
+  in both revisions.
+
 ## Audio Pipeline (2026-08-22, mac-m5-32g)
 
 Host `mac-m5-32g` (Apple M5, 4 performance + 6 efficiency cores, per

@@ -189,7 +189,12 @@ src/
   it excludes allocator/codec scratch, encoder working memory, and projected embeddings.
 - Consumes a private plan once, serially encodes groups through `image_views`, and moves
   their rows into an injection-ready prompt while retaining source/view identities and group plans.
-  Failure drops all request rows; it does not mutate shared state or caches.
+  Failure drops all request rows.
+- `ImageViewCache` holds the encoded views of the source a runtime encoded last, keyed by
+  `ImageSourceKey` (snapshot bytes, view geometry, preprocess profile, view encoding,
+  orientation). A request whose source has that key takes the held views and skips decode and
+  the vision encoder; a source that encodes successfully replaces the held one. Each
+  `ModelRuntime` owns one cache, and a fork starts with an empty one.
 - Internal foundation only: metadata/settings resolution and generation, CLI, embedded,
   REPL, retry, and batch/cache integration remain open.
 

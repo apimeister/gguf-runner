@@ -102,6 +102,8 @@ static X86_AVX2_FMA_CFG: OnceLock<bool> = OnceLock::new();
 #[cfg(target_arch = "x86_64")]
 static X86_F16C_CFG: OnceLock<bool> = OnceLock::new();
 #[cfg(target_arch = "x86_64")]
+static X86_AVX512F_CFG: OnceLock<bool> = OnceLock::new();
+#[cfg(target_arch = "x86_64")]
 static X86_QK_MR4_CFG: OnceLock<bool> = OnceLock::new();
 #[cfg(target_arch = "x86_64")]
 static X86_AVXVNNI_CFG: OnceLock<bool> = OnceLock::new();
@@ -320,6 +322,12 @@ pub(crate) fn use_x86_f16c() -> bool {
             && std::arch::is_x86_feature_detected!("f16c")
             && std::arch::is_x86_feature_detected!("fma")
     })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn use_x86_avx512f() -> bool {
+    *X86_AVX512F_CFG.get_or_init(|| std::arch::is_x86_feature_detected!("avx512f"))
 }
 
 #[cfg(target_arch = "x86_64")]

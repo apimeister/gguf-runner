@@ -6,7 +6,7 @@ use crate::engine::types::ImageViewSpec;
 use crate::engine::vision::PreparedImageTensor;
 use crate::engine::vision::groups::{ImageViewGroupPlan, PlannedImageSource};
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct EncodedImageView {
     pub(crate) spec: ImageViewSpec,
     pub(crate) embeddings: MediaEmbeddingSequence,

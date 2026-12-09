@@ -762,6 +762,40 @@ unsafe fn dot_f32_avx2_ptr(a: *const f32, b: *const f32, n: usize) -> f32 {
     sum
 }
 
+/// One weight row against four activation rows: the four sums
+/// `dot_f32_avx2_ptr(x[t], w, n)` computed side by side. Every pair keeps that
+/// function's two accumulators, reduction and scalar tail, so each sum has the
+/// same bits as a separate call, and the eight FMAs of a step are independent.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_f32_avx2_1x4_ptr(w: *const f32, x: [*const f32; 4], n: usize) -> [f32; 4] {
+    let mut i = 0usize;
+    let mut acc = [_mm256_setzero_ps(); 8];
+    while i + 16 <= n {
+        let w0 = _mm256_loadu_ps(w.add(i));
+        let w1 = _mm256_loadu_ps(w.add(i + 8));
+        acc[0] = _mm256_fmadd_ps(_mm256_loadu_ps(x[0].add(i)), w0, acc[0]);
+        acc[1] = _mm256_fmadd_ps(_mm256_loadu_ps(x[0].add(i + 8)), w1, acc[1]);
+        acc[2] = _mm256_fmadd_ps(_mm256_loadu_ps(x[1].add(i)), w0, acc[2]);
+        acc[3] = _mm256_fmadd_ps(_mm256_loadu_ps(x[1].add(i + 8)), w1, acc[3]);
+        acc[4] = _mm256_fmadd_ps(_mm256_loadu_ps(x[2].add(i)), w0, acc[4]);
+        acc[5] = _mm256_fmadd_ps(_mm256_loadu_ps(x[2].add(i + 8)), w1, acc[5]);
+        acc[6] = _mm256_fmadd_ps(_mm256_loadu_ps(x[3].add(i)), w0, acc[6]);
+        acc[7] = _mm256_fmadd_ps(_mm256_loadu_ps(x[3].add(i + 8)), w1, acc[7]);
+        i += 16;
+    }
+    let mut sums = [0.0f32; 4];
+    for (t, sum) in sums.iter_mut().enumerate() {
+        *sum = hsum256_ps(_mm256_add_ps(acc[2 * t], acc[2 * t + 1]));
+        let mut j = i;
+        while j < n {
+            *sum += *x[t].add(j) * *w.add(j);
+            j += 1;
+        }
+    }
+    sums
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx,f16c,fma")]
 unsafe fn vec_dot_f16_f16c_prefix(x: *const f32, w: *const u8, n: usize) -> f32 {
@@ -2283,6 +2317,24 @@ pub(crate) fn matmul_prepared_activation_supported(qw: &QuantizedTensor) -> bool
     #[cfg(not(target_arch = "x86_64"))]
     {
         let _ = n;
+        false
+    }
+}
+
+/// Whether a matmul over `qw` runs on this CPU's multi-row int8 kernels. A
+/// stored embedding matrix with such a kernel serves as the output head.
+pub(crate) fn matmul_int8_rows_supported(qw: &QuantizedTensor) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        matches!(
+            qw.ttype.0,
+            GGML_TYPE_Q2_K | GGML_TYPE_Q4_K | GGML_TYPE_Q5_K | GGML_TYPE_Q6_K
+        ) && use_x86_qk_mr4()
+            && matmul_prepared_activation_supported(qw)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = qw;
         false
     }
 }
@@ -5925,101 +5977,151 @@ unsafe fn vec_dot_q5_k_4rows_x86_vnni_prequant_impl(
     sums
 }
 
+/// Four Q6_K rows against int8 activations, 32 weights per `vpdpbusd`.
+///
+/// A row's 6-bit weights are unpacked 32 at a time to `q + 128` bytes and
+/// multiplied into eight dword sums. The `128 * sum(x)` bias leaves through
+/// the first dword of each 16-weight half, the dwords become floats, and each
+/// half takes its `d * scale * x_scale` factor on the way into the row's
+/// eight-lane accumulator. Nothing leaves the vector registers until a row's
+/// last block. The sums match `vec_dot_q6_k_4rows_i8_ref` up to float rounding.
 #[cfg(target_arch = "x86_64")]
-#[inline(always)]
-unsafe fn vec_dot_q6_k_4rows_x86_vnni_prequant_impl(
-    preq: &Q8ActivationPrequant<'_>,
-    r0: &[u8],
-    r1: &[u8],
-    r2: &[u8],
-    r3: &[u8],
-    n: usize,
-    dot16: X86DotU8I8x16,
-) -> [f32; 4] {
-    let rows = [r0, r1, r2, r3];
-    let nb = n / QK_K;
-    let block_sz = get_type_size(GgmlType(GGML_TYPE_Q6_K));
-    let mut sums = [0.0f32; 4];
+macro_rules! vec_dot_q6_k_4rows_x86_vnni_prequant {
+    ($name:ident, $features:literal, $dpbusd:ident) => {
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = $features)]
+        unsafe fn $name(
+            preq: &Q8ActivationPrequant<'_>,
+            r0: &[u8],
+            r1: &[u8],
+            r2: &[u8],
+            r3: &[u8],
+            n: usize,
+        ) -> [f32; 4] {
+            let rows = [r0, r1, r2, r3];
+            let nb = n / QK_K;
+            let block_sz = get_type_size(GgmlType(GGML_TYPE_Q6_K));
+            let x_blocks = nb * (QK_K / QK8_0);
+            assert!(
+                rows.iter().all(|row| row.len() >= nb * block_sz)
+                    && preq.xq_i8.len() >= x_blocks * QK8_0
+                    && preq.scales.len() >= x_blocks
+                    && preq.i8_sums_lo.len() >= x_blocks
+                    && preq.i8_sums_hi.len() >= x_blocks
+            );
 
-    for i in 0..nb {
-        let off = i * block_sz;
-        let block_base = i * (QK_K / QK8_0);
-        let mut d = [0.0f32; 4];
-        let mut ql_off = [0usize; 4];
-        let mut qh_off = [0usize; 4];
-        let mut sc_off = [0usize; 4];
-        for r in 0..4 {
-            d[r] = fp16_to_fp32(read_u16_le(rows[r], off + QK_K / 2 + QK_K / 4 + QK_K / 16));
-            ql_off[r] = off;
-            qh_off[r] = off + QK_K / 2;
-            sc_off[r] = off + QK_K / 2 + QK_K / 4;
-        }
-
-        for n_outer in (0..QK_K).step_by(128) {
-            let x_blocks = [
-                block_base + n_outer / QK8_0,
-                block_base + n_outer / QK8_0 + 1,
-                block_base + n_outer / QK8_0 + 2,
-                block_base + n_outer / QK8_0 + 3,
+            let low4 = _mm256_set1_epi8(0x0f);
+            let low2 = _mm256_set1_epi8(0x03);
+            let bias = _mm256_set1_epi8(96);
+            let zero = _mm256_setzero_si256();
+            // Lanes 0..4 take the scale of a block's first half, 4..8 the second.
+            let half_scales = [
+                _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1),
+                _mm256_setr_epi32(2, 2, 2, 2, 3, 3, 3, 3),
+                _mm256_setr_epi32(4, 4, 4, 4, 5, 5, 5, 5),
+                _mm256_setr_epi32(6, 6, 6, 6, 7, 7, 7, 7),
             ];
+            let mut acc = [_mm256_setzero_ps(); 4];
 
-            for r in 0..4 {
-                let ql = &rows[r][ql_off[r]..ql_off[r] + 64];
-                let qh = &rows[r][qh_off[r]..qh_off[r] + 32];
-                let sc = &rows[r][sc_off[r]..sc_off[r] + 8];
-                let mut q_u = [[0u8; QK8_0]; 4];
-
-                for l in 0..QK8_0 {
-                    let ql0 = ql[l];
-                    let ql1 = ql[l + 32];
-                    let qh0 = qh[l];
-                    let v1 = (ql0 & 0x0f) | (((qh0 >> 0) & 0x03) << 4);
-                    let v2 = (ql1 & 0x0f) | (((qh0 >> 2) & 0x03) << 4);
-                    let v3 = (ql0 >> 4) | (((qh0 >> 4) & 0x03) << 4);
-                    let v4 = (ql1 >> 4) | (((qh0 >> 6) & 0x03) << 4);
-                    q_u[0][l] = v1 + 96;
-                    q_u[1][l] = v2 + 96;
-                    q_u[2][l] = v3 + 96;
-                    q_u[3][l] = v4 + 96;
-                }
-
-                let scales = [
-                    d[r] * sc[0] as i8 as f32,
-                    d[r] * sc[1] as i8 as f32,
-                    d[r] * sc[2] as i8 as f32,
-                    d[r] * sc[3] as i8 as f32,
-                    d[r] * sc[4] as i8 as f32,
-                    d[r] * sc[5] as i8 as f32,
-                    d[r] * sc[6] as i8 as f32,
-                    d[r] * sc[7] as i8 as f32,
-                ];
-
-                let mut acc = 0.0f32;
-                for b in 0..4 {
-                    let x_block = x_blocks[b];
-                    let x_scale = preq.scales[x_block];
-                    if x_scale == 0.0 {
-                        continue;
+            for i in 0..nb {
+                let off = i * block_sz;
+                for group in 0..2usize {
+                    let x_block = i * (QK_K / QK8_0) + group * 4;
+                    let mut xq = [zero; 4];
+                    let mut x_scale = [_mm256_setzero_ps(); 4];
+                    let mut x_bias = [zero; 4];
+                    for b in 0..4 {
+                        let block = x_block + b;
+                        xq[b] = _mm256_loadu_si256(
+                            preq.xq_i8.as_ptr().add(block * QK8_0) as *const __m256i
+                        );
+                        x_scale[b] = _mm256_set1_ps(*preq.scales.get_unchecked(block));
+                        x_bias[b] = _mm256_setr_epi32(
+                            128 * *preq.i8_sums_lo.get_unchecked(block),
+                            0,
+                            0,
+                            0,
+                            128 * *preq.i8_sums_hi.get_unchecked(block),
+                            0,
+                            0,
+                            0,
+                        );
                     }
-                    let xq = preq.xq_i8.as_ptr().add(x_block * QK8_0);
-                    let dot_lo = dot16(q_u[b].as_ptr(), xq) - 128 * preq.i8_sums_lo[x_block];
-                    let dot_hi =
-                        dot16(q_u[b].as_ptr().add(16), xq.add(16)) - 128 * preq.i8_sums_hi[x_block];
-                    acc += x_scale
-                        * (scales[2 * b] * dot_lo as f32 + scales[2 * b + 1] * dot_hi as f32);
-                }
-                sums[r] += acc;
-            }
-            for r in 0..4 {
-                ql_off[r] += 64;
-                qh_off[r] += 32;
-                sc_off[r] += 8;
-            }
-        }
-    }
 
-    sums
+                    for r in 0..4 {
+                        let row = rows[r].as_ptr().add(off);
+                        let ql0 = _mm256_loadu_si256(row.add(group * 64) as *const __m256i);
+                        let ql1 = _mm256_loadu_si256(row.add(group * 64 + 32) as *const __m256i);
+                        let qh =
+                            _mm256_loadu_si256(row.add(QK_K / 2 + group * 32) as *const __m256i);
+                        let scales = _mm_loadl_epi64(
+                            row.add(QK_K / 2 + QK_K / 4 + group * 8) as *const __m128i
+                        );
+                        let d = fp16_to_fp32(read_u16_le(
+                            rows[r],
+                            off + QK_K / 2 + QK_K / 4 + QK_K / 16,
+                        ));
+                        let scales = _mm256_mul_ps(
+                            _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(scales)),
+                            _mm256_set1_ps(d),
+                        );
+
+                        // The 16-bit shifts pull in bits of the neighbouring
+                        // byte; every mask below drops them again.
+                        let high =
+                            |shift: __m256i| _mm256_slli_epi16::<4>(_mm256_and_si256(shift, low2));
+                        let q = [
+                            _mm256_or_si256(_mm256_and_si256(ql0, low4), high(qh)),
+                            _mm256_or_si256(
+                                _mm256_and_si256(ql1, low4),
+                                high(_mm256_srli_epi16::<2>(qh)),
+                            ),
+                            _mm256_or_si256(
+                                _mm256_and_si256(_mm256_srli_epi16::<4>(ql0), low4),
+                                high(_mm256_srli_epi16::<4>(qh)),
+                            ),
+                            _mm256_or_si256(
+                                _mm256_and_si256(_mm256_srli_epi16::<4>(ql1), low4),
+                                high(_mm256_srli_epi16::<6>(qh)),
+                            ),
+                        ];
+
+                        for b in 0..4 {
+                            let dots = $dpbusd(zero, _mm256_add_epi8(q[b], bias), xq[b]);
+                            let dots = _mm256_cvtepi32_ps(_mm256_sub_epi32(dots, x_bias[b]));
+                            let scale = _mm256_mul_ps(
+                                _mm256_permutevar8x32_ps(scales, half_scales[b]),
+                                x_scale[b],
+                            );
+                            acc[r] = _mm256_fmadd_ps(dots, scale, acc[r]);
+                        }
+                    }
+                }
+            }
+
+            [
+                hsum256_ps(acc[0]),
+                hsum256_ps(acc[1]),
+                hsum256_ps(acc[2]),
+                hsum256_ps(acc[3]),
+            ]
+        }
+    };
 }
+
+#[cfg(target_arch = "x86_64")]
+vec_dot_q6_k_4rows_x86_vnni_prequant!(
+    vec_dot_q6_k_4rows_x86_avxvnni_prequant,
+    "avx2,avxvnni,fma",
+    _mm256_dpbusd_avx_epi32
+);
+
+#[cfg(target_arch = "x86_64")]
+vec_dot_q6_k_4rows_x86_vnni_prequant!(
+    vec_dot_q6_k_4rows_x86_avx512vnni_prequant,
+    "avx2,avx512vnni,avx512vl,fma",
+    _mm256_dpbusd_epi32
+);
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,avxvnni,fma")]
@@ -6097,32 +6199,6 @@ unsafe fn vec_dot_q5_k_4rows_x86_avx512vnni_prequant(
     n: usize,
 ) -> [f32; 4] {
     vec_dot_q5_k_4rows_x86_vnni_prequant_impl(preq, r0, r1, r2, r3, n, dot_u8_i8_32_x86_avx512vnni)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,avxvnni,fma")]
-unsafe fn vec_dot_q6_k_4rows_x86_avxvnni_prequant(
-    preq: &Q8ActivationPrequant<'_>,
-    r0: &[u8],
-    r1: &[u8],
-    r2: &[u8],
-    r3: &[u8],
-    n: usize,
-) -> [f32; 4] {
-    vec_dot_q6_k_4rows_x86_vnni_prequant_impl(preq, r0, r1, r2, r3, n, dot_u8_i8_16_x86_avxvnni)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,avx512vnni,avx512vl,fma")]
-unsafe fn vec_dot_q6_k_4rows_x86_avx512vnni_prequant(
-    preq: &Q8ActivationPrequant<'_>,
-    r0: &[u8],
-    r1: &[u8],
-    r2: &[u8],
-    r3: &[u8],
-    n: usize,
-) -> [f32; 4] {
-    vec_dot_q6_k_4rows_x86_vnni_prequant_impl(preq, r0, r1, r2, r3, n, dot_u8_i8_16_x86_avx512vnni)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -10204,47 +10280,127 @@ pub(crate) fn matmul_quantized_batch_dequantized(
     }
 
     let prof_t0 = prof_start();
-    let fill = |dequant: &mut Vec<f32>, base_row: usize, block: &mut [f32]| -> Result<(), String> {
-        if dequant.len() < n {
-            dequant.resize(n, 0.0);
-        }
+    // Each task owns a band of weight rows. It dequantizes a tile of them that
+    // stays in the core's cache, then walks a block of activation rows once
+    // per tile, a few rows at a time, and takes every weight row of the tile
+    // against them. All tasks share one activation block at a time, sized to
+    // stay in the cache the cores share. The band's results are token-major,
+    // `block[token * rows_here + row]`.
+    let tile = (BATCH_TILE_VALUES / n).max(1);
+    let fill = |weights: &mut Vec<f32>,
+                base_row: usize,
+                block: &mut [f32],
+                tokens: std::ops::Range<usize>|
+     -> Result<(), String> {
         let rows_here = block.len() / m;
-        for i in 0..rows_here {
-            matmul_prefetch_row(mapped, data_offset, row_size, base_row + i, d);
-            let row_off = data_offset + (base_row + i) * row_size;
-            let row = &mapped[row_off..row_off + row_size];
-            dequantize_row_into(qw.ttype, row, &mut dequant[..n], n)?;
-            for b in 0..m {
-                block[i * m + b] = dot_f32_simd(&inp[b * n..(b + 1) * n], &dequant[..n]);
+        let tile_rows = tile.min(rows_here);
+        if weights.len() < tile_rows * n {
+            weights.resize(tile_rows * n, 0.0);
+        }
+        for first_row in (0..rows_here).step_by(tile_rows) {
+            let end_row = (first_row + tile_rows).min(rows_here);
+            for i in first_row..end_row {
+                matmul_prefetch_row(mapped, data_offset, row_size, base_row + i, d);
+                let row_off = data_offset + (base_row + i) * row_size;
+                let row = &mapped[row_off..row_off + row_size];
+                let slot = (i - first_row) * n;
+                dequantize_row_into(qw.ttype, row, &mut weights[slot..slot + n], n)?;
+            }
+            let tile_weights = &weights[..(end_row - first_row) * n];
+            let mut token = tokens.start;
+            #[cfg(target_arch = "x86_64")]
+            if use_x86_avx2_fma() {
+                while token + 4 <= tokens.end {
+                    let x = &inp[token * n..(token + 4) * n];
+                    let rows = [
+                        x.as_ptr(),
+                        x[n..].as_ptr(),
+                        x[2 * n..].as_ptr(),
+                        x[3 * n..].as_ptr(),
+                    ];
+                    for (i, w) in (first_row..end_row).zip(tile_weights.chunks_exact(n)) {
+                        let sums = unsafe { dot_f32_avx2_1x4_ptr(w.as_ptr(), rows, n) };
+                        for (k, sum) in sums.into_iter().enumerate() {
+                            block[(token + k) * rows_here + i] = sum;
+                        }
+                    }
+                    token += 4;
+                }
+            }
+            while token < tokens.end {
+                let x = &inp[token * n..(token + 1) * n];
+                for (i, w) in (first_row..end_row).zip(tile_weights.chunks_exact(n)) {
+                    block[token * rows_here + i] = dot_f32_simd(x, w);
+                }
+                token += 1;
             }
         }
         Ok(())
     };
+    let block_tokens = (BATCH_BLOCK_VALUES / n).max(4);
 
-    if d >= par_matmul_min_rows() {
-        let chunk_rows = par_matmul_chunk_rows();
-        let results: Vec<Result<(), String>> = tmp[..d * m]
-            .par_chunks_mut(chunk_rows * m)
-            .enumerate()
-            .map_init(Vec::new, |dequant, (chunk_idx, block)| {
-                fill(dequant, chunk_idx * chunk_rows, block)
-            })
-            .collect();
-        for r in results {
-            r?;
+    let chunk_rows = if d >= par_matmul_min_rows() {
+        let chunk_rows = batch_chunk_rows(d, n);
+        for first_token in (0..m).step_by(block_tokens) {
+            let tokens = first_token..(first_token + block_tokens).min(m);
+            let results: Vec<Result<(), String>> = tmp[..d * m]
+                .par_chunks_mut(chunk_rows * m)
+                .enumerate()
+                .map_init(Vec::new, |weights, (chunk_idx, block)| {
+                    fill(weights, chunk_idx * chunk_rows, block, tokens.clone())
+                })
+                .collect();
+            for r in results {
+                r?;
+            }
         }
+        chunk_rows
     } else {
-        let mut dequant = Vec::new();
-        fill(&mut dequant, 0, &mut tmp[..d * m])?;
-    }
+        let mut weights = Vec::new();
+        fill(&mut weights, 0, &mut tmp[..d * m], 0..m)?;
+        d
+    };
 
-    for b in 0..m {
-        for r in 0..d {
-            out[b * d + r] = tmp[r * m + b];
+    // A token's output row is the bands' runs for that token, in band order.
+    let bands = &tmp[..d * m];
+    let gather = |(token, token_out): (usize, &mut [f32])| {
+        for (band, rows) in token_out.chunks_mut(chunk_rows).enumerate() {
+            let run = band * chunk_rows * m + token * rows.len();
+            rows.copy_from_slice(&bands[run..run + rows.len()]);
         }
+    };
+    if d * m >= PAR_GATHER_MIN_VALUES {
+        out[..m * d].par_chunks_mut(d).enumerate().for_each(gather);
+    } else {
+        out[..m * d].chunks_mut(d).enumerate().for_each(gather);
     }
     prof_end(&PROF_MATMUL_NS, prof_t0);
     Ok(())
+}
+
+/// Values in a weight tile of a batched matmul: 320 KB as F32, which leaves
+/// room in a core's L2 for the tile of the core's second thread.
+const BATCH_TILE_VALUES: usize = 80 * 1024;
+
+/// Values in the activation block the tasks of a batched matmul share: 4 MB as
+/// F32, a part of the cache the cores share.
+#[cfg(not(test))]
+const BATCH_BLOCK_VALUES: usize = 1 << 20;
+
+/// In tests a block holds 4,096 values, so a few short rows span several.
+#[cfg(test)]
+const BATCH_BLOCK_VALUES: usize = 1 << 12;
+
+/// Smallest batched result whose token rows are gathered in parallel.
+const PAR_GATHER_MIN_VALUES: usize = 1 << 16;
+
+/// Rows per parallel task of a batched matmul: the largest band whose weights
+/// fit one tile and that gives every worker the same number of tasks.
+fn batch_chunk_rows(rows: usize, cols: usize) -> usize {
+    let workers = rayon::current_num_threads().max(1);
+    let tile_rows = (BATCH_TILE_VALUES / cols).max(1);
+    let tasks_per_worker = rows.div_ceil(workers * tile_rows);
+    rows.div_ceil(workers * tasks_per_worker)
 }
 
 #[cfg(test)]
@@ -11913,5 +12069,130 @@ mod batch_exact_tests {
                 }
             }
         }
+    }
+
+    /// The batched kernel is a different loop order over the same dots: every
+    /// (token, row) result carries the bits of one `dot_f32_simd` call, across
+    /// tile seams, token remainders, vector tails and the parallel split.
+    #[test]
+    fn batch_dequantized_is_bitwise_equal_to_single_dots() {
+        let mut st = 0x5EED_0BA7_C4ED_0001u64;
+        // (rows, cols, tokens): 2051 columns force several weight tiles; 400
+        // rows take the parallel path, where 130 tokens of 72 columns span
+        // three of the test-sized activation blocks and leave a remainder of
+        // two tokens.
+        for (d, n, m) in [(7, 48, 2), (40, 2051, 37), (400, 72, 130), (5, 16, 4)] {
+            let weights: Vec<f32> = (0..d * n)
+                .map(|_| (xs(&mut st) % 2001) as f32 / 1000.0 - 1.0)
+                .collect();
+            let mapped: Vec<u8> = weights.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let qw = QuantizedTensor {
+                data_offset: 0,
+                ttype: GgmlType(GGML_TYPE_F32),
+                rows: d,
+                cols: n,
+            };
+            let inp: Vec<f32> = (0..m * n)
+                .map(|_| (xs(&mut st) % 4001) as f32 / 500.0 - 4.0)
+                .collect();
+            let mut out = vec![0.0f32; m * d];
+            let mut tmp = Vec::new();
+            matmul_quantized_batch_dequantized(&mut out, &inp, &qw, &mapped, m, 0, d, &mut tmp)
+                .unwrap();
+            for b in 0..m {
+                for r in 0..d {
+                    let want = dot_f32_simd(&inp[b * n..(b + 1) * n], &weights[r * n..(r + 1) * n]);
+                    assert_eq!(
+                        out[b * d + r].to_bits(),
+                        want.to_bits(),
+                        "rows={d} cols={n} tokens={m} token={b} row={r}",
+                    );
+                }
+            }
+        }
+    }
+
+    /// `vpdpbusd` over eight dword lanes, one lane at a time.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn dpbusd_lanewise(acc: __m256i, a: __m256i, b: __m256i) -> __m256i {
+        let mut unsigned = [0u8; 32];
+        let mut signed = [0i8; 32];
+        let mut lanes = [0i32; 8];
+        _mm256_storeu_si256(unsigned.as_mut_ptr() as *mut __m256i, a);
+        _mm256_storeu_si256(signed.as_mut_ptr() as *mut __m256i, b);
+        _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, acc);
+        for (lane, sum) in lanes.iter_mut().enumerate() {
+            for k in 0..4 {
+                *sum += unsigned[lane * 4 + k] as i32 * signed[lane * 4 + k] as i32;
+            }
+        }
+        _mm256_loadu_si256(lanes.as_ptr() as *const __m256i)
+    }
+
+    // The kernel around a lane-by-lane `vpdpbusd`: it runs on every AVX2 CPU,
+    // so the unpack, bias and scale steps are checked where VNNI is absent.
+    #[cfg(target_arch = "x86_64")]
+    vec_dot_q6_k_4rows_x86_vnni_prequant!(
+        vec_dot_q6_k_4rows_x86_lanewise_prequant,
+        "avx2,fma",
+        dpbusd_lanewise
+    );
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn q6k_vnni_prequant_kernels_match_the_int8_reference() {
+        let mut st = 0x06B1_7C0D_E5EE_D001u64;
+        let mut kernels_run = std::collections::BTreeSet::new();
+        for nb in [1usize, 4, 14] {
+            let n = nb * QK_K;
+            let (_, mapped) = synth(GGML_TYPE_Q6_K, 4, n, &mut st);
+            let row_size = get_row_size(n, GgmlType(GGML_TYPE_Q6_K));
+            let rows: Vec<&[u8]> = mapped.chunks(row_size).collect();
+            let mut x: Vec<f32> = (0..n)
+                .map(|_| (xs(&mut st) % 8001) as f32 / 1000.0 - 4.0)
+                .collect();
+            // One activation block of zeros: its scale is zero.
+            x[QK8_0..2 * QK8_0].fill(0.0);
+
+            let want = vec_dot_q6_k_4rows_i8_ref(&x, rows[0], rows[1], rows[2], rows[3], n);
+            let mut scratch = MatmulActivationScratch::new();
+            let preq = prequantize_activation_q8(&x, n, &mut scratch);
+            let mut got: Vec<(&str, [f32; 4])> = Vec::new();
+            if use_x86_avx2_fma() {
+                got.push(("lanewise", unsafe {
+                    vec_dot_q6_k_4rows_x86_lanewise_prequant(
+                        &preq, rows[0], rows[1], rows[2], rows[3], n,
+                    )
+                }));
+            }
+            if use_x86_avx_vnni() {
+                got.push(("avxvnni", unsafe {
+                    vec_dot_q6_k_4rows_x86_avxvnni_prequant(
+                        &preq, rows[0], rows[1], rows[2], rows[3], n,
+                    )
+                }));
+            }
+            if use_x86_avx512_vnni_q8() {
+                got.push(("avx512vnni", unsafe {
+                    vec_dot_q6_k_4rows_x86_avx512vnni_prequant(
+                        &preq, rows[0], rows[1], rows[2], rows[3], n,
+                    )
+                }));
+            }
+            for (kernel, sums) in got {
+                kernels_run.insert(kernel);
+                for r in 0..4 {
+                    let tol = 1e-4f32 * want[r].abs().max(1.0);
+                    assert!(
+                        (sums[r] - want[r]).abs() <= tol,
+                        "{kernel} nb={nb} row={r}: got {}, want {}",
+                        sums[r],
+                        want[r],
+                    );
+                }
+            }
+        }
+        eprintln!("q6k vnni prequant kernels compared on this CPU: {kernels_run:?}");
     }
 }
